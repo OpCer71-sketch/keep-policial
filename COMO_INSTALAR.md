@@ -50,6 +50,8 @@ No painel o administrador pode:
 - **desativar, reativar ou desbloquear** usuários (desbloquear libera quem errou a senha 5 vezes);
 - ver, para cada policial, o texto exato que ele digita no app (`login@endereço`);
 - ver a **auditoria** e filtrá-la por usuário;
+- **ver e editar as fichas** (versão 3.4) na página **Fichas**: busca por nome, alcunha, CPF, RG, mãe, REDS ou placa; ficha completa com fotos e histórico; edição de dados pessoais, CNH, comportamento, status, passagens e veículos. Cada abertura e cada alteração ficam na auditoria (aparelho: "painel do servidor"), e os celulares recebem as mudanças na próxima sincronização. Se alguém alterar a ficha pelo app enquanto ela está aberta no painel, o painel avisa antes de sobrescrever. Fotos continuam sendo incluídas pelo app;
+- alternar o **tema** (botão no canto superior direito): **automático** (segue o Ubuntu), **claro** ou **escuro**. A escolha fica salva no navegador;
 - publicar **avisos** que aparecem como pop-up no app (veja "Avisos do comando");
 - **atualizar o servidor** pela página **Atualizações** (veja "Atualização do servidor");
 - mudar o **nome do destacamento**, o **endereço pela internet** e a **duração da sessão** (padrão: 10 horas).

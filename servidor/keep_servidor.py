@@ -43,9 +43,9 @@ import urllib.request
 import uuid
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
-VERSAO = "3.3.1"
+VERSAO = "3.4.0"
 DADOS = os.environ.get("KEEP_DADOS", "/var/lib/keeppolicial")
 
 ARQ_CONFIG = "config.json"
@@ -1306,7 +1306,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"historico": itens})
 
     def r_listar(self, db, u, q):
-        termo = normalizar((q.get("q") or [""])[0]).strip()
+        self._json(200, {"suspeitos": Handler._buscar_fichas(db, (q.get("q") or [""])[0])})
+
+    @staticmethod
+    def _buscar_fichas(db, texto):
+        """Lista resumida das fichas (busca do app e do painel)."""
+        termo = normalizar(texto or "").strip()
         sql = ("SELECT s.id, s.nome, s.alcunha, s.cpf, s.comportamento, s.atualizado_em, "
                "s.cnh_categoria, s.cnh_validade, s.status, "
                "(SELECT f.id FROM fotos f WHERE f.suspeito_id = s.id ORDER BY f.ordem LIMIT 1) "
@@ -1322,10 +1327,10 @@ class Handler(BaseHTTPRequestHandler):
                 p = p.replace("%", "").replace("_", "")
                 args += ["%" + p + "%", "%" + (re.sub(r"[^0-9a-z]", "", p) or p) + "%"]
         sql += " ORDER BY s.atualizado_em DESC"
-        itens = [dict(r) for r in db.execute(sql, args).fetchall()]
-        self._json(200, {"suspeitos": itens})
+        return [dict(r) for r in db.execute(sql, args).fetchall()]
 
-    def _validar_ficha(self, dados):
+    @staticmethod
+    def _validar_ficha(dados):
         ficha = {}
         for campo, limite in LIMITES.items():
             valor = str(dados.get(campo, "") or "").strip()
@@ -1348,9 +1353,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise Erro(400, "Categoria de CNH inválida.")
             ficha["cnh_categoria"] = cat
         if "cnh_validade" in dados:
-            ficha["cnh_validade"] = self._data_iso(dados.get("cnh_validade"))
+            ficha["cnh_validade"] = Handler._data_iso(dados.get("cnh_validade"))
         if "nascimento" in dados:
-            ficha["nascimento"] = self._data_iso(dados.get("nascimento"))
+            ficha["nascimento"] = Handler._data_iso(dados.get("nascimento"))
         if "status" in dados:
             st = str(dados.get("status") or "").strip().upper()
             if st not in STATUS_OPERACIONAL:
@@ -1403,7 +1408,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         raise Erro(400, "Data inválida: use dia/mês/ano.")
 
-    def _gravar_passagens(self, db, sid, listas, ficha):
+    @staticmethod
+    def _gravar_passagens(db, sid, listas, ficha):
         lista, lista_v = listas
         db.execute("DELETE FROM passagens WHERE suspeito_id = ?", (sid,))
         for i, (reds, descr, data) in enumerate(lista):
@@ -1426,7 +1432,8 @@ class Handler(BaseHTTPRequestHandler):
         ])
         db.execute("UPDATE suspeitos SET busca = ? WHERE id = ?", (busca, sid))
 
-    def _ficha_completa(self, db, sid):
+    @staticmethod
+    def _ficha_completa(db, sid):
         s = db.execute("SELECT * FROM suspeitos WHERE id = ?", (sid,)).fetchone()
         if not s:
             raise Erro(404, "Ficha não encontrada.")
@@ -1505,9 +1512,14 @@ class Handler(BaseHTTPRequestHandler):
     def r_atualizar(self, db, u, q, sid):
         if not db.execute("SELECT 1 FROM suspeitos WHERE id = ?", (sid,)).fetchone():
             raise Erro(404, "Ficha não encontrada.")
-        dados = self._ler_json()
-        ficha, lista = self._validar_ficha(dados)
-        antigo = self._ficha_completa(db, sid)
+        resposta = Handler._aplicar_edicao(db, sid, self._ler_json(), u["usuario"], self.ip)
+        self._json(200, resposta)
+
+    @staticmethod
+    def _aplicar_edicao(db, sid, dados, autor, ip):
+        """Grava a edicao de uma ficha (app ou painel) e registra o que mudou na auditoria."""
+        ficha, lista = Handler._validar_ficha(dados)
+        antigo = Handler._ficha_completa(db, sid)
         # Edicao feita offline sobre uma versao que mudou no servidor: vale a mais
         # recente (a ultima a chegar), mas o conflito e registrado e nada se perde,
         # pois o registro de auditoria guarda os valores anteriores.
@@ -1523,18 +1535,18 @@ class Handler(BaseHTTPRequestHandler):
              ficha["pai"], ficha["mae"], ficha["comportamento"], ficha["observacoes"],
              ficha["busca"], ficha.get("cnh_numero"), ficha.get("cnh_categoria"),
              ficha.get("cnh_validade"), ficha.get("status"), ficha.get("nascimento"),
-             u["usuario"], agora_iso(), sid))
-        self._gravar_passagens(db, sid, lista, ficha)
-        detalhe = self._diferencas(antigo, ficha, lista[0], lista[1])
+             autor, agora_iso(), sid))
+        Handler._gravar_passagens(db, sid, lista, ficha)
+        detalhe = Handler._diferencas(antigo, ficha, lista[0], lista[1])
         if conflito:
             detalhe += (" | CONFLITO: a edição partiu de uma versão anterior; havia alteração de "
                         "%s em %s" % (antigo["atualizado_por"], antigo["atualizado_em"]))
-        auditar(db, u["usuario"], self.ip, "EDITAR_FICHA_CONFLITO" if conflito else "EDITAR_FICHA",
+        auditar(db, autor, ip, "EDITAR_FICHA_CONFLITO" if conflito else "EDITAR_FICHA",
                 ("%s (%s) | %s" % (sid, ficha["nome"], detalhe))[:1200])
         db.commit()
-        resposta = self._ficha_completa(db, sid)
+        resposta = Handler._ficha_completa(db, sid)
         resposta["conflito"] = conflito
-        self._json(200, resposta)
+        return resposta
 
     def r_excluir(self, db, u, q, sid):
         if u["papel"] != "admin":
@@ -1725,48 +1737,96 @@ MINUTOS_SESSAO_PAINEL = 30
 _sessoes_painel = {}
 _trava_painel = threading.Lock()
 
-CSS_PAINEL = """
+_CORES_CLARO = """
+--fundo:#ECEFF4;--texto:#1A1F2B;--cartao:#fff;--borda:#D5DAE3;--linha:#E3E7EE;--suave:#5B6475;
+--topo:#1B2A4A;--topo-sub:#C9D2E3;--prim:#1B2A4A;--prim-texto:#fff;--titulo:#1B2A4A;
+--campo:#fff;--campo-borda:#C3CAD6;--pre:#F5F7FA;--destaque:#C9A227;--link:#1B4FA0;
+--ok-f:#E3F2E5;--ok-t:#1E5E22;--novo-f:#FFF4D6;--novo-t:#5C4400;--novo-b:#E8C766;
+--erro-f:#FBE4E4;--erro-t:#8E1F1F;--info-f:#EEF1F6;--info-t:#33405A;
+--ina-f:#E9ECF1;--ina-t:#5B6475;--bloq-f:#FDEBD8;--bloq-t:#9A3D00;--adm-f:#F6EDCB;--adm-t:#6B5200;
+--perigo:#C62828;color-scheme:light;
+"""
+
+_CORES_ESCURO = """
+--fundo:#111316;--texto:#E3E6EA;--cartao:#1B1E23;--borda:#2E333B;--linha:#2A2E35;--suave:#9AA2AE;
+--topo:#0B0C0E;--topo-sub:#9AA2AE;--prim:#C9A227;--prim-texto:#16181B;--titulo:#E0C463;
+--campo:#14171B;--campo-borda:#3A404A;--pre:#14171B;--destaque:#C9A227;--link:#8DB4F0;
+--ok-f:#16301A;--ok-t:#9BD5A0;--novo-f:#33290C;--novo-t:#F1D58A;--novo-b:#6B5718;
+--erro-f:#3A1517;--erro-t:#F3A6A6;--info-f:#1F242C;--info-t:#B8C2D0;
+--ina-f:#2A2E35;--ina-t:#9AA2AE;--bloq-f:#3A2410;--bloq-t:#F2B27A;--adm-f:#33290C;--adm-t:#E8CD78;
+--perigo:#D84343;color-scheme:dark;
+"""
+
+CSS_PAINEL = (":root{%s}:root[data-tema=escuro]{%s}"
+              "@media (prefers-color-scheme:dark){:root:not([data-tema=claro]){%s}}"
+              % (_CORES_CLARO, _CORES_ESCURO, _CORES_ESCURO)) + """
 *{box-sizing:border-box}
-body{margin:0;font-family:"Segoe UI",Ubuntu,Roboto,Arial,sans-serif;background:#ECEFF4;color:#1A1F2B;font-size:15px}
-header{background:#1B2A4A;color:#fff;padding:14px 24px;display:flex;align-items:center;gap:24px;flex-wrap:wrap}
+body{margin:0;font-family:"Segoe UI",Ubuntu,Roboto,Arial,sans-serif;background:var(--fundo);color:var(--texto);font-size:15px}
+a{color:var(--link)}
+header{background:var(--topo);color:#fff;padding:14px 24px;display:flex;align-items:center;gap:24px;flex-wrap:wrap}
 header b{font-size:18px;margin-right:auto}
-header b small{display:block;font-weight:normal;font-size:13px;color:#C9D2E3}
+header b small{display:block;font-weight:normal;font-size:13px;color:var(--topo-sub)}
 header a,header button{color:#fff;text-decoration:none;font-size:15px;background:none;border:0;cursor:pointer;padding:6px 2px;font-family:inherit}
-header a.atual{border-bottom:3px solid #C9A227}
+header a.atual{border-bottom:3px solid var(--destaque)}
+header button.tema{border:1px solid #ffffff55;border-radius:6px;padding:5px 10px;font-size:13px}
 main{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
-.cartao{background:#fff;border:1px solid #D5DAE3;border-radius:10px;padding:18px 20px;margin-bottom:18px}
-h1{font-size:20px;margin:0 0 14px}h2{font-size:17px;margin:0 0 12px;color:#1B2A4A}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid #E3E7EE;vertical-align:middle}
-th{font-size:13px;color:#5B6475;font-weight:600}
-td small{color:#5B6475}
-label{display:block;font-size:13px;color:#5B6475;margin:10px 0 4px}
-textarea{width:100%;padding:9px 10px;border:1px solid #C3CAD6;border-radius:6px;font-size:15px;font-family:inherit;resize:vertical}
-pre.notas{white-space:pre-wrap;background:#F5F7FA;border-radius:6px;padding:10px;font-size:13px;max-height:260px;overflow:auto}
-input,select{width:100%;padding:9px 10px;border:1px solid #C3CAD6;border-radius:6px;font-size:15px;font-family:inherit}
+.cartao{background:var(--cartao);border:1px solid var(--borda);border-radius:10px;padding:18px 20px;margin-bottom:18px}
+h1{font-size:20px;margin:0 0 14px}h2{font-size:17px;margin:0 0 12px;color:var(--titulo)}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--linha);vertical-align:middle}
+th{font-size:13px;color:var(--suave);font-weight:600}
+td small{color:var(--suave)}
+label{display:block;font-size:13px;color:var(--suave);margin:10px 0 4px}
+textarea{width:100%;padding:9px 10px;border:1px solid var(--campo-borda);border-radius:6px;font-size:15px;font-family:inherit;resize:vertical;background:var(--campo);color:var(--texto)}
+pre.notas{white-space:pre-wrap;background:var(--pre);border-radius:6px;padding:10px;font-size:13px;max-height:260px;overflow:auto}
+input,select{width:100%;padding:9px 10px;border:1px solid var(--campo-borda);border-radius:6px;font-size:15px;font-family:inherit;background:var(--campo);color:var(--texto)}
 .linha{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:0 14px}
-.botao{display:inline-block;background:#1B2A4A;color:#fff;border:0;border-radius:6px;padding:9px 16px;font-size:14px;cursor:pointer;text-decoration:none;font-family:inherit}
-.botao.sec{background:#fff;color:#1B2A4A;border:1px solid #1B2A4A}
-.botao.perigo{background:#C62828}
+.botao{display:inline-block;background:var(--prim);color:var(--prim-texto);border:0;border-radius:6px;padding:9px 16px;font-size:14px;cursor:pointer;text-decoration:none;font-family:inherit}
+.botao.sec{background:transparent;color:var(--titulo);border:1px solid var(--titulo)}
+.botao.perigo{background:var(--perigo);color:#fff}
 .botao.peq{padding:5px 10px;font-size:13px}
-.acoes{display:flex;gap:6px;flex-wrap:wrap}.acoes form{margin:0}
+.acoes{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.acoes form{margin:0}
 .aviso{padding:11px 14px;border-radius:8px;margin-bottom:16px}
-.aviso.ok{background:#E3F2E5;color:#1E5E22}.aviso.novo{background:#FFF4D6;color:#5C4400;border:1px solid #E8C766}.aviso.erro{background:#FBE4E4;color:#8E1F1F}
+.aviso.ok{background:var(--ok-f);color:var(--ok-t)}.aviso.novo{background:var(--novo-f);color:var(--novo-t);border:1px solid var(--novo-b)}
+.aviso.erro{background:var(--erro-f);color:var(--erro-t)}.aviso.info{background:var(--info-f);color:var(--info-t)}
+.aviso a{color:inherit}
 .etq{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
-.etq.ativo{background:#E3F2E5;color:#1E5E22}.etq.inativo{background:#E9ECF1;color:#5B6475}
-.etq.bloq{background:#FDEBD8;color:#9A3D00}.etq.admin{background:#F6EDCB;color:#6B5200}
-.codigo{font-family:Consolas,"Ubuntu Mono",monospace;font-size:24px;letter-spacing:1px;color:#1B2A4A;font-weight:bold}
+.etq.ativo{background:var(--ok-f);color:var(--ok-t)}.etq.inativo{background:var(--ina-f);color:var(--ina-t)}
+.etq.bloq{background:var(--bloq-f);color:var(--bloq-t)}.etq.admin{background:var(--adm-f);color:var(--adm-t)}
+.etq.perigo{background:var(--erro-f);color:var(--erro-t)}
+.codigo{font-family:Consolas,"Ubuntu Mono",monospace;font-size:24px;letter-spacing:1px;color:var(--titulo);font-weight:bold}
 .mono{font-family:Consolas,"Ubuntu Mono",monospace}
-.dica{color:#5B6475;font-size:13px}
+.dica{color:var(--suave);font-size:13px}
 .entrada{max-width:380px;margin:60px auto}
 .rolagem{overflow-x:auto}
+.dados{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:4px 18px}
+.dados div{padding:6px 0;border-bottom:1px solid var(--linha)}
+.dados span{display:block;font-size:12px;color:var(--suave)}
+.fotos{display:flex;gap:10px;flex-wrap:wrap}
+.fotos img{height:180px;max-width:100%;border-radius:8px;border:1px solid var(--borda);object-fit:cover}
+.miniatura{width:44px;height:44px;border-radius:6px;object-fit:cover;border:1px solid var(--borda);display:block}
+table.edicao td{padding:4px;border:0}table.edicao input{padding:7px 8px}
 """
 
 JS_PAINEL = """
+(function(){var t=localStorage.getItem("kp_tema");
+if(t!=="claro"&&t!=="escuro")t="auto";document.documentElement.setAttribute("data-tema",t);})();
+function rotuloTema(){var b=document.getElementById("btema");if(!b)return;
+var t=document.documentElement.getAttribute("data-tema");
+b.textContent={auto:"Tema: automático",claro:"Tema: claro",escuro:"Tema: escuro"}[t];}
+function trocarTema(){var o=["auto","claro","escuro"],
+t=o[(o.indexOf(document.documentElement.getAttribute("data-tema"))+1)%3];
+localStorage.setItem("kp_tema",t);document.documentElement.setAttribute("data-tema",t);rotuloTema();}
+document.addEventListener("DOMContentLoaded",function(){rotuloTema();
+var b=document.getElementById("btema");if(b)b.addEventListener("click",trocarTema);});
 function gerarSenha(id){var a="abcdefghjkmnpqrstuvwxyzACDEFGHJKLMNPQRSTUVWXYZ2345679",
 r=new Uint32Array(10),s="";crypto.getRandomValues(r);
 for(var i=0;i<10;i++)s+=a[r[i]%a.length];
 document.querySelectorAll("#"+id+" input[name=senha],#"+id+" input[name=senha2]").forEach(
 function(e){e.type="text";e.value=s;});}
+function novaLinha(tabela){var t=document.getElementById(tabela),m=document.getElementById(tabela+"-modelo");
+var n=t.querySelectorAll("tr.item").length;if(n>=parseInt(t.getAttribute("data-max"),10))return;
+var tr=document.createElement("tr");tr.className="item";tr.innerHTML=m.innerHTML.split("__N__").join(n);
+t.appendChild(tr);}
 """
 
 
@@ -1816,12 +1876,13 @@ class HandlerPainel(BaseHTTPRequestHandler):
                 if origem and origem != "http://" + host:
                     return self._html(403, "Origem não permitida.")
                 tamanho = int(self.headers.get("Content-Length", "0") or 0)
-                if tamanho > 64 * 1024:
+                if tamanho > 256 * 1024:
                     self.close_connection = True
                     return self._html(413, "Formulário grande demais.")
                 bruto = self.rfile.read(tamanho).decode("utf-8", "replace") if tamanho else ""
                 self.form = {k: v[0] for k, v in parse_qs(bruto, keep_blank_values=True).items()}
             url = urlparse(self.path)
+            _contexto.dispositivo = "painel do servidor"
             db = abrir_db()
             try:
                 self._rotear(db, metodo, url.path, parse_qs(url.query))
@@ -1847,7 +1908,7 @@ class HandlerPainel(BaseHTTPRequestHandler):
         # Origin: null nos formularios e a conferencia de origem os recusaria.
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; "
+                         "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "
                          "script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
         for nome, valor in extras:
             self.send_header(nome, valor)
@@ -1900,7 +1961,7 @@ class HandlerPainel(BaseHTTPRequestHandler):
         cfg = carregar_config()
         nav = ""
         if s:
-            itens = [("/", "Policiais"), ("/avisos", "Avisos"), ("/auditoria", "Auditoria"),
+            itens = [("/", "Policiais"), ("/fichas", "Fichas"), ("/avisos", "Avisos"), ("/auditoria", "Auditoria"),
                      ("/falhas", "Falhas%s" % _selo_falhas()),
                      ("/atualizacoes", "Atualizações"), ("/config", "Configurações")]
             nav = "".join("<a href='%s'%s>%s</a>" % (h, " class='atual'" if h == atual else "", t)
@@ -1926,7 +1987,9 @@ class HandlerPainel(BaseHTTPRequestHandler):
                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                 "<title>%s - Keep Policial</title><style>%s</style><script>%s</script></head>"
                 "<body><header><b>Keep Policial<small>%s - painel do administrador - versão %s"
-                "</small></b>%s</header><main>%s%s</main></body></html>"
+                "</small></b>%s<button type='button' class='tema' id='btema' "
+                "title='Alternar entre automático, claro e escuro'>Tema</button></header>"
+                "<main>%s%s</main></body></html>"
                 % (_e(titulo), CSS_PAINEL, JS_PAINEL, _e(cfg["nome_destacamento"]),
                    VERSAO.rsplit(".", 1)[0], nav, aviso, corpo))
 
@@ -1947,6 +2010,22 @@ class HandlerPainel(BaseHTTPRequestHandler):
         autor = s["usuario"]["usuario"]
         achou = re.fullmatch(r"/usuarios/(\d+)(/ativar|/remover)?", rota)
         achou_aviso = re.fullmatch(r"/avisos/(\d+)/ativar", rota)
+        achou_ficha = re.fullmatch(r"/fichas/([0-9a-f]{32})(/editar)?", rota)
+        achou_foto = re.fullmatch(r"/fichas/foto/([0-9a-f]{32})", rota)
+        if metodo == "GET" and rota == "/fichas":
+            return self._g_fichas(db, s, q)
+        if metodo == "GET" and achou_foto:
+            return self._g_foto(db, achou_foto.group(1))
+        if achou_ficha:
+            sid = achou_ficha.group(1)
+            if not db.execute("SELECT 1 FROM suspeitos WHERE id=?", (sid,)).fetchone():
+                return self._html(404, "Ficha não encontrada (pode ter sido excluída).")
+            if metodo == "GET" and not achou_ficha.group(2):
+                return self._g_ficha(db, s, sid)
+            if metodo == "GET":
+                return self._g_editar_ficha(db, s, sid)
+            if metodo == "POST" and achou_ficha.group(2):
+                return self._p_editar_ficha(db, s, sid, autor)
         try:
             if metodo == "GET" and rota == "/avisos":
                 return self._g_avisos(db, s)
@@ -2235,6 +2314,312 @@ class HandlerPainel(BaseHTTPRequestHandler):
                     uid, _e(u["usuario"]), csrf))
         self._enviar(200, self._pagina("Editar usuário", corpo, s, "/"))
 
+    # -- fichas ------------------------------------------------------------
+
+    ROTULOS_COMPORTAMENTO = {"": "Não informado", "OBEDIENTE": "Obediente",
+                             "RESISTENTE_PASSIVO": "Resistente passivo",
+                             "RESISTENTE_ATIVO": "Resistente ativo"}
+    ROTULOS_STATUS = {"": "Sem status", "EM_ACOMPANHAMENTO": "Em acompanhamento",
+                      "PRESO": "Preso", "FORAGIDO": "Foragido", "INATIVO": "Inativo"}
+    POR_PAGINA_FICHAS = 50
+
+    @staticmethod
+    def _data_br(iso):
+        try:
+            return datetime.strptime(iso or "", "%Y-%m-%d").strftime("%d/%m/%Y")
+        except ValueError:
+            return iso or ""
+
+    @staticmethod
+    def _quando(ts):
+        """'2026-11-28T14:03:11...' -> '28/11/2026 14:03'."""
+        try:
+            return datetime.fromisoformat(str(ts)[:19]).strftime("%d/%m/%Y %H:%M")
+        except ValueError:
+            return ts or ""
+
+    def _etq_comportamento(self, valor):
+        classe = {"RESISTENTE_ATIVO": "perigo", "RESISTENTE_PASSIVO": "bloq",
+                  "OBEDIENTE": "ativo"}.get(valor, "inativo")
+        return "<span class='etq %s'>%s</span>" % (
+            classe, _e(self.ROTULOS_COMPORTAMENTO.get(valor, valor)))
+
+    def _etq_status(self, valor):
+        if not valor:
+            return ""
+        classe = {"FORAGIDO": "perigo", "PRESO": "admin", "EM_ACOMPANHAMENTO": "bloq"}.get(
+            valor, "inativo")
+        return "<span class='etq %s'>%s</span>" % (classe, _e(self.ROTULOS_STATUS.get(valor, valor)))
+
+    def _g_fichas(self, db, s, q):
+        termo = (q.get("q") or [""])[0].strip()[:100]
+        try:
+            pagina = max(1, int((q.get("p") or ["1"])[0]))
+        except ValueError:
+            pagina = 1
+        itens = Handler._buscar_fichas(db, termo)
+        total = len(itens)
+        n = self.POR_PAGINA_FICHAS
+        paginas = max(1, (total + n - 1) // n)
+        pagina = min(pagina, paginas)
+        linhas = []
+        for f in itens[(pagina - 1) * n: pagina * n]:
+            capa = ("<img class='miniatura' src='/fichas/foto/%s' alt='' loading='lazy'>"
+                    % _e(f["foto_capa"]) if f["foto_capa"] else "")
+            linhas.append(
+                "<tr><td>%s</td><td><a href='/fichas/%s'><b>%s</b></a>%s</td><td class='mono'>%s"
+                "</td><td>%s %s</td><td>%d</td><td><small>%s</small></td>"
+                "<td><div class='acoes'><a class='botao sec peq' href='/fichas/%s'>Ver</a>"
+                "<a class='botao peq' href='/fichas/%s/editar'>Editar</a></div></td></tr>"
+                % (capa, f["id"], _e(f["nome"] or "(sem nome)"),
+                   "<br><small>vulgo %s</small>" % _e(f["alcunha"]) if f["alcunha"] else "",
+                   _e(f["cpf"]), self._etq_comportamento(f["comportamento"]),
+                   self._etq_status(f["status"]), f["qtd_passagens"],
+                   _e(self._quando(f["atualizado_em"])), f["id"], f["id"]))
+        navegacao = ""
+        if paginas > 1:
+            def link(pg, texto):
+                return "<a class='botao sec peq' href='/fichas?%s'>%s</a>" % (
+                    _e(urlencode({"q": termo, "p": pg})), texto)
+            navegacao = ("<p class='acoes'>%s<span class='dica'>Página %d de %d</span>%s</p>"
+                         % (link(pagina - 1, "&larr; Anterior") if pagina > 1 else "",
+                            pagina, paginas,
+                            link(pagina + 1, "Próxima &rarr;") if pagina < paginas else ""))
+        corpo = ("<div class='cartao'><h2>Fichas cadastradas (%d%s)</h2>"
+                 "<form method='get' action='/fichas' class='acoes' style='margin-bottom:12px'>"
+                 "<input name='q' value='%s' placeholder='Nome, alcunha, CPF, RG, mãe, REDS ou "
+                 "placa' style='max-width:420px' autofocus><button class='botao peq'>Buscar"
+                 "</button><a class='botao sec peq' href='/fichas'>Limpar</a></form>"
+                 "<div class='rolagem'><table><tr><th></th><th>Nome</th><th>CPF</th>"
+                 "<th>Comportamento / status</th><th>Passagens</th><th>Atualizada em</th><th></th>"
+                 "</tr>%s</table></div>%s<p class='dica'>As alterações feitas aqui chegam aos "
+                 "celulares na próxima sincronização e ficam no histórico da ficha (auditoria)."
+                 "</p></div>"
+                 % (total, " encontradas" if termo else "", _e(termo),
+                    "".join(linhas) or "<tr><td colspan='7'>Nenhuma ficha encontrada.</td></tr>",
+                    navegacao))
+        self._enviar(200, self._pagina("Fichas", corpo, s, "/fichas"))
+
+    def _g_foto(self, db, fid):
+        if not db.execute("SELECT 1 FROM fotos WHERE id = ?", (fid,)).fetchone():
+            return self._html(404, "Foto não encontrada.")
+        try:
+            with open(caminho(DIR_FOTOS, fid + ".jpg"), "rb") as f:
+                conteudo = f.read()
+        except FileNotFoundError:
+            return self._html(404, "Arquivo da foto não encontrado.")
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(conteudo)))
+        self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(conteudo)
+
+    def _g_ficha(self, db, s, sid):
+        f = Handler._ficha_completa(db, sid)
+        auditar(db, s["usuario"]["usuario"], "painel", "VER_FICHA", "%s (%s)" % (sid, f["nome"]))
+        db.commit()
+
+        def campo(rotulo, valor, mono=False):
+            return "<div><span>%s</span>%s</div>" % (
+                rotulo, ("<b class='mono'>%s</b>" if mono else "<b>%s</b>")
+                % (_e(valor) if valor else "<small class='dica'>—</small>"))
+
+        cnh_alerta = ""
+        if f.get("cnh_validade"):
+            try:
+                if datetime.strptime(f["cnh_validade"], "%Y-%m-%d").date() < datetime.now().date():
+                    cnh_alerta = " <span class='etq perigo'>vencida</span>"
+            except ValueError:
+                pass
+        dados = "".join([
+            campo("Nome", f["nome"]), campo("Alcunha", f["alcunha"]),
+            campo("CPF", f["cpf"], True), campo("RG", f["rg"], True),
+            campo("Nascimento", self._data_br(f.get("nascimento"))),
+            campo("Pai", f["pai"]), campo("Mãe", f["mae"]), campo("Endereço", f["endereco"]),
+        ])
+        cnh = "".join([
+            campo("Nº da CNH", f.get("cnh_numero"), True),
+            campo("Categoria", f.get("cnh_categoria")),
+            "<div><span>Validade</span><b>%s</b>%s</div>" % (
+                _e(self._data_br(f.get("cnh_validade"))) or "<small class='dica'>—</small>",
+                cnh_alerta),
+        ])
+        passagens = "".join("<tr><td class='mono'>%s</td><td>%s</td><td>%s</td></tr>" % (
+            _e(p["reds"]), _e(p["data"]), _e(p["descricao"])) for p in f["passagens"])
+        veiculos = "".join("<tr><td class='mono'><b>%s</b></td><td>%s</td><td>%s</td>"
+                           "<td>%s</td></tr>" % (_e(v["placa"]), _e(v["marca"]), _e(v["modelo"]),
+                                                 _e(v["cor"])) for v in f["veiculos"])
+        fotos = "".join("<a href='/fichas/foto/%s' target='_blank'><img src='/fichas/foto/%s' "
+                        "alt='Foto'></a>" % (x, x) for x in f["fotos"])
+        historico = "".join(
+            "<tr><td class='mono'><small>%s</small></td><td>%s<br><small>%s</small></td>"
+            "<td>%s</td><td><small>%s</small></td></tr>" % (
+                _e(self._quando(r["ts"])), _e(r["usuario"]), _e(r["dispositivo"] or r["ip"]),
+                _e(r["acao"]), _e(r["alvo"]))
+            for r in db.execute("SELECT * FROM auditoria WHERE ficha_id=? ORDER BY id DESC "
+                                "LIMIT 100", (sid,)))
+        corpo = (
+            "<div class='cartao'><div class='acoes' style='justify-content:space-between'>"
+            "<h1 style='margin:0'>%s</h1><div class='acoes'>"
+            "<a class='botao' href='/fichas/%s/editar'>Editar ficha</a>"
+            "<a class='botao sec' href='/fichas'>Voltar à lista</a></div></div>"
+            "<p>%s %s</p><p class='dica'>Criada por %s em %s · última alteração por %s em %s</p>"
+            "</div>"
+            "<div class='cartao'><h2>Dados pessoais</h2><div class='dados'>%s</div>"
+            "<label>Observações</label><pre class='notas'>%s</pre></div>"
+            "<div class='cartao'><h2>CNH</h2><div class='dados'>%s</div></div>"
+            "<div class='cartao'><h2>Passagens (%d)</h2><div class='rolagem'><table>"
+            "<tr><th>REDS</th><th>Data</th><th>Descrição</th></tr>%s</table></div></div>"
+            "<div class='cartao'><h2>Veículos (%d)</h2><div class='rolagem'><table>"
+            "<tr><th>Placa</th><th>Marca</th><th>Modelo</th><th>Cor</th></tr>%s</table></div></div>"
+            "<div class='cartao'><h2>Fotos (%d)</h2>%s</div>"
+            "<div class='cartao'><h2>Histórico da ficha</h2><div class='rolagem'><table>"
+            "<tr><th>Quando</th><th>Quem / aparelho</th><th>Ação</th><th>Detalhe</th></tr>%s"
+            "</table></div></div>"
+            % (_e(f["nome"] or f["alcunha"]), sid,
+               self._etq_comportamento(f["comportamento"]), self._etq_status(f.get("status")),
+               _e(f["criado_por"]), _e(self._quando(f["criado_em"])), _e(f["atualizado_por"]),
+               _e(self._quando(f["atualizado_em"])),
+               dados, _e(f["observacoes"]) or "—", cnh,
+               len(f["passagens"]), passagens or "<tr><td colspan='3'>Nenhuma.</td></tr>",
+               len(f["veiculos"]), veiculos or "<tr><td colspan='4'>Nenhum.</td></tr>",
+               len(f["fotos"]), "<div class='fotos'>%s</div>" % fotos if fotos else
+               "<p class='dica'>Sem fotos. As fotos são enviadas pelo aplicativo.</p>",
+               historico or "<tr><td colspan='4'>Sem registros.</td></tr>"))
+        self._enviar(200, self._pagina(f["nome"] or "Ficha", corpo, s, "/fichas"))
+
+    def _dados_do_formulario(self):
+        """Converte o formulario do painel no mesmo formato JSON que o app envia."""
+        f = self.form
+        dados = {c: f.get(c, "") for c in LIMITES}
+        for c in ("comportamento", "status", "cnh_numero", "cnh_categoria", "cnh_validade",
+                  "nascimento", "base_atualizado_em"):
+            dados[c] = f.get(c, "")
+        dados["passagens"] = []
+        for i in range(MAX_PASSAGENS + 1):
+            if "p_reds_%d" % i not in f:
+                break
+            dados["passagens"].append({"reds": f.get("p_reds_%d" % i, ""),
+                                       "data": f.get("p_data_%d" % i, ""),
+                                       "descricao": f.get("p_descr_%d" % i, "")})
+        dados["veiculos"] = []
+        for i in range(MAX_VEICULOS + 1):
+            if "v_placa_%d" % i not in f:
+                break
+            dados["veiculos"].append({c: f.get("v_%s_%d" % (c, i), "") for c in LIMITES_VEICULO})
+        return dados
+
+    def _g_editar_ficha(self, db, s, sid, dados=None, erro="", status=200):
+        if dados is None:
+            dados = Handler._ficha_completa(db, sid)
+            dados["base_atualizado_em"] = dados["atualizado_em"]
+            auditar(db, s["usuario"]["usuario"], "painel", "VER_FICHA",
+                    "%s (%s) | aberta para edição" % (sid, dados["nome"]))
+            db.commit()
+        d = {k: ("" if v is None else v) for k, v in dados.items()}
+
+        def entrada(nome, rotulo, extra=""):
+            limite = LIMITES.get(nome)
+            return "<div><label>%s</label><input name='%s' value='%s'%s%s></div>" % (
+                rotulo, nome, _e(d.get(nome, "")),
+                " maxlength='%d'" % limite if limite else "", extra)
+
+        def selecao(nome, rotulo, opcoes):
+            atual = d.get(nome, "")
+            return "<div><label>%s</label><select name='%s'>%s</select></div>" % (
+                rotulo, nome, "".join("<option value='%s'%s>%s</option>" % (
+                    _e(v), " selected" if v == atual else "", _e(t)) for v, t in opcoes))
+
+        def linha_passagem(i, p):
+            return ("<td><input name='p_reds_%s' value='%s' maxlength='%d' class='mono'></td>"
+                    "<td><input name='p_data_%s' value='%s' maxlength='10' "
+                    "placeholder='dd/mm/aaaa'></td><td><input name='p_descr_%s' value='%s' "
+                    "maxlength='%d'></td>" % (i, _e(p.get("reds", "")), LIMITE_REDS, i,
+                                              _e(p.get("data", "")), i,
+                                              _e(p.get("descricao", "")), LIMITE_DESCR_PASSAGEM))
+
+        def linha_veiculo(i, v):
+            return "".join("<td><input name='v_%s_%s' value='%s' maxlength='%d'%s></td>" % (
+                c, i, _e(v.get(c, "")), lim, " class='mono'" if c == "placa" else "")
+                for c, lim in (("placa", 8), ("marca", 40), ("modelo", 60), ("cor", 30)))
+
+        passagens = list(d.get("passagens") or []) + [{}]
+        veiculos = list(d.get("veiculos") or []) + [{}]
+        tab_p = "".join("<tr class='item'>%s</tr>" % linha_passagem(i, p)
+                        for i, p in enumerate(passagens[:MAX_PASSAGENS]))
+        tab_v = "".join("<tr class='item'>%s</tr>" % linha_veiculo(i, v)
+                        for i, v in enumerate(veiculos[:MAX_VEICULOS]))
+        msg = "<div class='aviso erro'>%s</div>" % _e(erro) if erro else ""
+        corpo = (
+            "%s<form method='post' action='/fichas/%s/editar'>"
+            "<input type='hidden' name='csrf' value='%s'>"
+            "<input type='hidden' name='base_atualizado_em' value='%s'>"
+            "<div class='cartao'><div class='acoes' style='justify-content:space-between'>"
+            "<h1 style='margin:0'>Editar ficha</h1><div class='acoes'>"
+            "<button class='botao'>Salvar alterações</button>"
+            "<a class='botao sec' href='/fichas/%s'>Cancelar</a></div></div></div>"
+            "<div class='cartao'><h2>Dados pessoais</h2><div class='linha'>%s%s%s%s%s%s%s</div>"
+            "<div class='linha'>%s</div><div class='linha'>%s%s</div>"
+            "<label>Observações (até %d caracteres)</label>"
+            "<textarea name='observacoes' rows='3' maxlength='%d'>%s</textarea></div>"
+            "<div class='cartao'><h2>CNH</h2><div class='linha'>%s%s%s</div></div>"
+            "<div class='cartao'><h2>Passagens</h2><p class='dica'>Para remover uma passagem, "
+            "apague o REDS e a descrição dela.</p><div class='rolagem'><table class='edicao' "
+            "id='tpass' data-max='%d'><tr><th style='width:24%%'>REDS</th><th style='width:16%%'>Data</th><th>Descrição</th></tr>%s"
+            "</table></div><template id='tpass-modelo'>%s</template>"
+            "<p><button type='button' class='botao sec peq' onclick=\"novaLinha('tpass')\">"
+            "+ Adicionar passagem</button></p></div>"
+            "<div class='cartao'><h2>Veículos</h2><p class='dica'>Para remover um veículo, "
+            "apague todos os campos dele.</p><div class='rolagem'><table class='edicao' "
+            "id='tveic' data-max='%d'><tr><th>Placa</th><th>Marca</th><th>Modelo</th>"
+            "<th>Cor</th></tr>%s</table></div><template id='tveic-modelo'>%s</template>"
+            "<p><button type='button' class='botao sec peq' onclick=\"novaLinha('tveic')\">"
+            "+ Adicionar veículo</button></p></div>"
+            "<p class='acoes'><button class='botao'>Salvar alterações</button>"
+            "<a class='botao sec' href='/fichas/%s'>Cancelar</a></p>"
+            "<p class='dica'>As fotos são incluídas e removidas pelo aplicativo.</p></form>"
+            % (msg, sid, _e(s["csrf"]), _e(d.get("base_atualizado_em", "")), sid,
+               entrada("nome", "Nome"), entrada("alcunha", "Alcunha"),
+               entrada("cpf", "CPF", " class='mono'"), entrada("rg", "RG", " class='mono'"),
+               entrada("nascimento", "Nascimento", " type='date'"),
+               selecao("comportamento", "Comportamento",
+                       list(self.ROTULOS_COMPORTAMENTO.items())),
+               selecao("status", "Status operacional", list(self.ROTULOS_STATUS.items())),
+               entrada("endereco", "Endereço"), entrada("pai", "Pai"), entrada("mae", "Mãe"),
+               LIMITES["observacoes"], LIMITES["observacoes"], _e(d.get("observacoes", "")),
+               entrada("cnh_numero", "Nº da CNH (11 dígitos)",
+                       " maxlength='11' inputmode='numeric' class='mono'"),
+               selecao("cnh_categoria", "Categoria",
+                       [(c, c or "Não informada") for c in CNH_CATEGORIAS]),
+               entrada("cnh_validade", "Validade", " type='date'"),
+               MAX_PASSAGENS, tab_p, linha_passagem("__N__", {}),
+               MAX_VEICULOS, tab_v, linha_veiculo("__N__", {}), sid))
+        self._enviar(status, self._pagina("Editar ficha", corpo, s, "/fichas"))
+
+    def _p_editar_ficha(self, db, s, sid, autor):
+        dados = self._dados_do_formulario()
+        atual = db.execute("SELECT atualizado_por, atualizado_em FROM suspeitos WHERE id=?",
+                           (sid,)).fetchone()
+        if dados.get("base_atualizado_em") != atual["atualizado_em"]:
+            # Alguem (app ou outro painel) alterou a ficha durante a edicao: mostra o aviso
+            # e mantem o que foi digitado; um novo "Salvar" confirma a substituicao.
+            dados["base_atualizado_em"] = atual["atualizado_em"]
+            return self._g_editar_ficha(
+                db, s, sid, dados, "Esta ficha foi alterada por %s em %s enquanto você "
+                "editava. Confira a ficha atual (abra em outra aba) e, se quiser manter os "
+                "dados abaixo, clique em Salvar alterações de novo." % (
+                    atual["atualizado_por"], self._quando(atual["atualizado_em"])), 409)
+        try:
+            Handler._aplicar_edicao(db, sid, dados, autor, "painel")
+        except Erro as e:
+            db.rollback()
+            return self._g_editar_ficha(db, s, sid, dados, e.mensagem, 400)
+        self._avisar(s, "ok", "Ficha salva. Os celulares recebem a alteração na próxima "
+                              "sincronização.")
+        return self._redirecionar("/fichas/%s" % sid)
+
     def _alertas(self, db, cfg):
         """Avisos de saude do sistema na pagina inicial do painel."""
         out = []
@@ -2270,7 +2655,7 @@ class HandlerPainel(BaseHTTPRequestHandler):
             out.append("Sem informação de versão do app (ainda não acessaram com a versão 3.1 "
                        "ou mais nova): %s." % _e(", ".join(sem_info)))
         return "".join("<div class='aviso novo'>%s</div>" % t if not t.startswith("Sem inf")
-                       else "<div class='aviso ok' style='background:#EEF1F6;color:#33405A'>%s"
+                       else "<div class='aviso info'>%s"
                             "</div>" % t for t in out)
 
     def _g_falhas(self, db, s):
