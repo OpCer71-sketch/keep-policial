@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Ponto unico de acesso as fichas para as telas. As telas leem e gravam AQUI (copia
@@ -67,6 +68,42 @@ final class Repositorio {
         synchronized (BUSCA) {
             BUSCA.clear();
         }
+    }
+
+    /** Acesso revogado: apaga a copia local deste usuario. As filas de envio nao sao tocadas. */
+    static void revogar(Context c, String donoRevogado) {
+        ArmazemLocal a = arm(c);
+        synchronized (TRAVA) {
+            if (donoRevogado.equalsIgnoreCase(a.meta("dono"))) a.limparFichas();
+        }
+        synchronized (BUSCA) {
+            BUSCA.clear();
+        }
+    }
+
+    /** Sem sessao e com o prazo offline vencido, a copia local nao fica no aparelho. */
+    static void conferirPrazo(Context c) {
+        if (Sessao.ativa()) return;
+        ArmazemLocal a = arm(c);
+        synchronized (TRAVA) {
+            String donoLocal = a.meta("dono");
+            if (donoLocal != null && LoginOffline.prazoVencido(c, donoLocal)) a.limparFichasSemPendencia();
+        }
+    }
+
+    // -- o que mudou de identificacao depois de enviado ------------------------
+
+    /** "ficha|data local" -> data que o servidor gravou ao receber aquela versao. */
+    private static final Map<String, String> CONFIRMADAS = new ConcurrentHashMap<>();
+    /** "local:..." -> id que a foto recebeu no servidor. */
+    private static final Map<String, String> FOTOS_ENVIADAS = new ConcurrentHashMap<>();
+
+    static void versaoConfirmada(String fichaId, String local, String doServidor) {
+        if (!local.isEmpty() && !doServidor.isEmpty()) CONFIRMADAS.put(fichaId + "|" + local, doServidor);
+    }
+
+    static void fotoEnviada(String local, String idServidor) {
+        FOTOS_ENVIADAS.put(local, idServidor);
     }
 
     // -- leitura ---------------------------------------------------------------
@@ -267,10 +304,12 @@ final class Repositorio {
     /**
      * Grava a ficha NO APARELHO e a coloca na fila de envio. Funciona sem internet.
      *
+     * @param baseTela      "atualizado_em" da ficha quando a tela foi preenchida (detecta se
+     *                      um colega a alterou nesse meio tempo)
      * @param fotosNovas    JPEGs ainda nao enviados
      * @param fotosRemovidas ids de fotos a remover (do servidor ou "local:...")
      */
-    static JSONObject salvar(Context c, String idExistente, JSONObject corpo,
+    static JSONObject salvar(Context c, String idExistente, String baseTela, JSONObject corpo,
                              List<byte[]> fotosNovas, List<String> fotosRemovidas) throws IOException {
         ArmazemLocal a = arm(c);
         String dono = dono();
@@ -278,57 +317,85 @@ final class Repositorio {
         try {
             boolean novo = idExistente == null;
             String id = novo ? UUID.randomUUID().toString().replace("-", "") : idExistente;
-            JSONObject antigo = novo ? null : a.ficha(id);
             JSONObject f = new JSONObject(corpo.toString());
             String agora = agora();
             f.put("id", id);
-            if (antigo != null) {
-                for (String k : new String[]{"criado_por", "criado_em"}) f.put(k, antigo.optString(k));
-            } else {
-                f.put("criado_por", Sessao.usuario).put("criado_em", agora);
-            }
-            f.put("atualizado_por", Sessao.usuario).put("atualizado_em", agora);
 
-            // fotos: mantem as atuais, tira as removidas e acrescenta as novas (id "local:...")
-            JSONArray fotos = new JSONArray();
-            Set<String> tirar = new HashSet<>(fotosRemovidas);
-            JSONArray antes = antigo == null ? null : antigo.optJSONArray("fotos");
-            for (int i = 0; antes != null && i < antes.length(); i++) {
-                if (!tirar.contains(antes.optString(i))) fotos.put(antes.optString(i));
-            }
             List<String> idsNovos = new ArrayList<>();
             for (byte[] jpeg : fotosNovas) {
                 String pid = UUID.randomUUID().toString().replace("-", "");
                 a.gravarFoto(PASTA_PEND, pid, jpeg);
                 idsNovos.add("local:" + pid);
-                fotos.put("local:" + pid);
             }
-            f.put("fotos", fotos);
 
             synchronized (TRAVA) {
-                a.gravarFicha(f, true);
-                // junta com um envio de ficha ainda nao iniciado (so vale a ultima versao)
-                ArmazemLocal.Op existente = null;
-                for (ArmazemLocal.Op o : a.fila(dono)) {
-                    if (o.tipo.equals("SALVAR") && o.fichaId.equals(id) && !o.permanente
-                            && !Sincronizador.emEnvio(o.seq)) {
-                        existente = o;
-                    }
-                }
-                JSONObject dados = new JSONObject().put("ficha", f);
-                if (existente != null) {
-                    dados.put("novo", existente.dados.optBoolean("novo"))
-                            .put("base", existente.dados.optString("base"));
-                    a.atualizarOp(existente.seq, dados);
+                JSONObject antigo = novo ? null : a.ficha(id);
+                if (antigo != null) {
+                    for (String k : new String[]{"criado_por", "criado_em"}) f.put(k, antigo.optString(k));
                 } else {
-                    dados.put("novo", novo)
-                            .put("base", antigo == null ? "" : antigo.optString("atualizado_em"));
+                    f.put("criado_por", Sessao.usuario).put("criado_em", agora);
+                }
+                f.put("atualizado_por", Sessao.usuario).put("atualizado_em", agora);
+
+                // fotos: mantem as atuais, tira as removidas e acrescenta as novas (id "local:...")
+                List<String> removidas = new ArrayList<>();
+                for (String fid : fotosRemovidas) {
+                    String enviada = FOTOS_ENVIADAS.get(fid);  // subiu com a tela aberta
+                    removidas.add(enviada != null ? enviada : fid);
+                }
+                JSONArray fotos = new JSONArray();
+                Set<String> tirar = new HashSet<>(removidas);
+                JSONArray antes = antigo == null ? null : antigo.optJSONArray("fotos");
+                for (int i = 0; antes != null && i < antes.length(); i++) {
+                    if (!tirar.contains(antes.optString(i))) fotos.put(antes.optString(i));
+                }
+                for (String novoId : idsNovos) fotos.put(novoId);
+                f.put("fotos", fotos);
+
+                a.gravarFicha(f, true);
+                // junta com um envio de ficha ainda nao iniciado (so vale a ultima versao).
+                // Ficha nova continua "nova" ate o servidor confirmar, mesmo se foi recusada.
+                List<ArmazemLocal.Op> fila = a.fila(dono);
+                ArmazemLocal.Op existente = null, anterior = null;
+                boolean aindaNova = novo, tentado = false;
+                for (ArmazemLocal.Op o : fila) {
+                    if (!o.tipo.equals("SALVAR") || !o.fichaId.equals(id) || o.ilegivel) continue;
+                    anterior = o;
+                    aindaNova |= o.dados.optBoolean("novo");
+                    tentado |= o.dados.optBoolean("tentado");
+                    if (!Sincronizador.emEnvio(o.seq)) existente = o;
+                }
+                String base;
+                if (existente != null) {
+                    base = existente.dados.optString("base");
+                } else if (anterior != null) {
+                    base = anterior.dados.optString("base");
+                } else {
+                    base = baseTela != null ? baseTela
+                            : antigo == null ? "" : antigo.optString("atualizado_em");
+                    String confirmada = CONFIRMADAS.get(id + "|" + base);
+                    if (confirmada != null) base = confirmada;
+                }
+                JSONObject dados = new JSONObject().put("ficha", f).put("novo", aindaNova)
+                        .put("base", base).put("tentado", tentado);
+                if (existente != null) {
+                    a.atualizarOp(existente.seq, dados);
+                    if (existente.permanente) a.marcarErro(existente.seq, null, false);
+                } else {
                     a.enfileirar(dono, "SALVAR", id, dados);
+                }
+                for (ArmazemLocal.Op o : fila) {
+                    if (!o.fichaId.equals(id) || !o.permanente || o.ilegivel) continue;
+                    if (o.tipo.equals("SALVAR") && (existente == null || o.seq != existente.seq)) {
+                        a.removerOp(o.seq);  // substituida por esta versao completa
+                    } else if (o.tipo.equals("FOTO_ADD") && aindaNova) {
+                        a.marcarErro(o.seq, null, false);  // falhou porque a ficha nao existia
+                    }
                 }
                 for (String novoId : idsNovos) {
                     a.enfileirar(dono, "FOTO_ADD", id, new JSONObject().put("local", novoId));
                 }
-                for (String fid : fotosRemovidas) {
+                for (String fid : removidas) {
                     if (fid.startsWith("local:")) {
                         descartarFotoLocal(a, dono, id, fid);
                     } else {
@@ -361,20 +428,84 @@ final class Repositorio {
         String dono = dono();
         try {
             synchronized (TRAVA) {
-                boolean nuncaEnviada = false;
+                boolean nova = false, podeTerChegado = false;
                 for (ArmazemLocal.Op o : a.fila(dono)) {
                     if (!o.fichaId.equals(id)) continue;
-                    if (o.tipo.equals("SALVAR") && o.dados.optBoolean("novo")) nuncaEnviada = true;
+                    if (o.tipo.equals("SALVAR")) {
+                        nova |= o.dados.optBoolean("novo");
+                        podeTerChegado |= o.dados.optBoolean("tentado") || Sincronizador.emEnvio(o.seq);
+                    }
                     if (o.tipo.equals("FOTO_ADD")) a.apagarFoto(PASTA_PEND, o.dados.optString("local").replace("local:", ""));
                     if (!o.tipo.equals("CONSULTA")) a.removerOp(o.seq);
                 }
+                // ficha nova que talvez ja esteja no servidor tambem precisa ser excluida la
+                if (!nova || podeTerChegado) a.enfileirar(dono, "EXCLUIR", id, new JSONObject());
                 a.removerFicha(id);
-                if (!nuncaEnviada) a.enfileirar(dono, "EXCLUIR", id, new JSONObject());
             }
         } catch (RuntimeException e) {
             throw new IOException("Não foi possível excluir a ficha.", e);
         }
         Sincronizador.agendar(c);
+    }
+
+    /**
+     * O policial desistiu das alteracoes recusadas. Ficha que nunca existiu no servidor
+     * some do aparelho; as demais voltam a versao do servidor na proxima sincronizacao.
+     */
+    static void descartarRecusadas(Context c, List<Long> seqs) throws IOException {
+        ArmazemLocal a = arm(c);
+        String dono = dono();
+        synchronized (TRAVA) {
+            Set<String> novas = new HashSet<>();
+            boolean recarregar = false;
+            for (long seq : seqs) {
+                ArmazemLocal.Op o = a.op(seq);
+                if (o == null || !o.permanente) continue;  // corrigida enquanto o aviso estava aberto
+                a.removerOp(seq);
+                if (o.tipo.equals("CONSULTA")) continue;
+                recarregar = true;
+                if (o.tipo.equals("SALVAR") && o.dados.optBoolean("novo")) novas.add(o.fichaId);
+                if (o.tipo.equals("FOTO_ADD")) {
+                    String local = o.dados.optString("local");
+                    if (!local.isEmpty()) descartarFotoDaFicha(a, dono, o.fichaId, local);
+                }
+            }
+            for (String id : novas) {
+                boolean temOutraVersao = false;
+                for (ArmazemLocal.Op o : a.fila(dono)) {
+                    if (o.fichaId.equals(id) && o.tipo.equals("SALVAR")) temOutraVersao = true;
+                }
+                if (temOutraVersao) continue;
+                for (ArmazemLocal.Op o : a.fila(dono)) {
+                    if (!o.fichaId.equals(id)) continue;
+                    if (o.tipo.equals("FOTO_ADD")) {
+                        a.apagarFoto(PASTA_PEND, o.dados.optString("local").replace("local:", ""));
+                    }
+                    a.removerOp(o.seq);
+                }
+                a.removerFicha(id);
+            }
+            if (recarregar) a.meta("recarregar", "1");
+        }
+        Sincronizador.agendar(c);
+    }
+
+    private static void descartarFotoDaFicha(ArmazemLocal a, String dono, String fichaId, String local)
+            throws IOException {
+        a.apagarFoto(PASTA_PEND, local.replace("local:", ""));
+        JSONObject f = a.ficha(fichaId);
+        JSONArray fotos = f == null ? null : f.optJSONArray("fotos");
+        if (fotos == null) return;
+        JSONArray resto = new JSONArray();
+        for (int i = 0; i < fotos.length(); i++) {
+            if (!local.equals(fotos.optString(i))) resto.put(fotos.optString(i));
+        }
+        try {
+            f.put("fotos", resto);
+        } catch (JSONException e) {
+            throw new IOException(e);
+        }
+        a.gravarFicha(f, a.fichaTemFila(fichaId, dono));
     }
 
     // -- fotos -----------------------------------------------------------------
@@ -388,7 +519,10 @@ final class Repositorio {
         if (!Rede.disponivel(c) || !Sessao.ativa() || Sessao.offline) return null;
         b = Api.baixarFoto(idFoto);
         try {
-            a.gravarFoto(PASTA_CACHE, idFoto, b);
+            synchronized (TRAVA) {
+                // acesso pode ter sido revogado durante o download
+                if (Sessao.ativa()) a.gravarFoto(PASTA_CACHE, idFoto, b);
+            }
         } catch (IOException ignorado) {
             // sem espaco/chave: a foto aparece agora e sera baixada de novo depois
         }

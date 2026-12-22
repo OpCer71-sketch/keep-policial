@@ -49,6 +49,14 @@ public class LoginActivity extends BaseActivity {
             abrirFichas();
             return;
         }
+        final android.content.Context app = getApplicationContext();
+        EXEC.execute(() -> {
+            try {
+                Repositorio.conferirPrazo(app);
+            } catch (RuntimeException e) {
+                Diag.e("Login", "falha ao conferir o prazo offline", e);
+            }
+        });
         setContentView(R.layout.activity_login);
         tvDestacamento = findViewById(R.id.tvDestacamento);
         tvEndereco = findViewById(R.id.tvEndereco);

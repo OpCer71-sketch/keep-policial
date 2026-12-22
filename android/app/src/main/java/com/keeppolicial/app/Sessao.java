@@ -41,8 +41,18 @@ public final class Sessao {
     static boolean offline;
     /** Senha digitada neste login, SO na memoria: permite entrar de verdade quando a internet voltar. */
     static String senhaMemoria;
+    /** O servidor recusou a sessao em segundo plano: a proxima tela pede a senha de novo. */
+    static volatile boolean precisaLogin;
+    /** Por que a sessao foi pedida de novo ou encerrada (para mostrar ao usuario). */
+    static volatile String motivoEncerramento;
 
     private Sessao() {
+    }
+
+    static void pedirLogin(String motivo) {
+        senhaMemoria = null;
+        motivoEncerramento = motivo;
+        precisaLogin = true;
     }
 
     static boolean ativa() {
@@ -67,6 +77,7 @@ public final class Sessao {
         expiraEm = 0;
         offline = false;
         senhaMemoria = null;
+        precisaLogin = false;
         Imagens.limpar();
         c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().clear().apply();

@@ -57,6 +57,7 @@ public abstract class BaseActivity extends Activity {
                     + (Sessao.ativa() ? (Sessao.offline ? "offline" : "online") : "nenhuma"));
         }
         Falhas.instalar(this);
+        Api.iniciar(this);
         // Se o Android fechou o app, recupera a sessao guardada (ate expirar).
         if (!Sessao.ativa()) Sessao.restaurar(this);
         if (exigeSessao() && !Sessao.ativa()) {
@@ -68,9 +69,11 @@ public abstract class BaseActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (Sessao.ativa() && Sessao.expirada()) {
+        if (Sessao.ativa() && (Sessao.expirada() || LoginOffline.relogioAtrasado(this))) {
             Sessao.encerrar(this);
             Toast.makeText(this, "Sessão expirada. Faça login novamente.", Toast.LENGTH_LONG).show();
+        } else if (Sessao.ativa()) {
+            LoginOffline.anotarHora(this);
         }
         if (exigeSessao() && !Sessao.ativa() && !encerrando) {
             encerrando = true;
@@ -119,6 +122,12 @@ public abstract class BaseActivity extends Activity {
     }
 
     protected void tratarErro(Exception e) {
+        if (e instanceof Api.ErroRevogado && exigeSessao()) {
+            // a Api ja apagou os dados e encerrou a sessao
+            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            irParaLogin();
+            return;
+        }
         if (e instanceof Api.ErroApi && ((Api.ErroApi) e).status == 401 && exigeSessao()) {
             Sessao.encerrar(this);
             Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();

@@ -24,13 +24,17 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -42,9 +46,9 @@ import java.util.zip.ZipInputStream;
  *
  * Planilha: a primeira linha tem os nomes das colunas (nome, alcunha, cpf, rg,
  * endereco, pai, mae, comportamento, observacoes, reds, data, natureza, marca,
- * modelo, cor, placa). Cada linha e uma ficha; linhas com o mesmo CPF (ou mesmo
- * nome e mae), ou sem nome logo abaixo de uma ficha, acrescentam passagens e
- * veiculos a ela.
+ * modelo, cor, placa). Cada linha e uma ficha; linhas com o mesmo CPF valido (ou,
+ * sem CPF, mesmo nome e mae preenchidos), ou sem nome logo abaixo de uma ficha,
+ * acrescentam passagens e veiculos a ela.
  */
 final class Importador {
     static final int MAX_BYTES = 15 * 1024 * 1024;
@@ -56,8 +60,29 @@ final class Importador {
             "nome", "alcunha", "cpf", "rg", "endereco", "pai", "mae", "comportamento", "observacoes"};
     private static final Map<String, Integer> LIMITES = new HashMap<>();
     private static final Map<String, String> APELIDOS = new HashMap<>();
+    private static final String[] CAMPOS_PASSAGEM = {"reds", "data", "descricao"};
+    private static final String[] CAMPOS_VEICULO = {"marca", "modelo", "cor", "placa"};
+    /** Valores aceitos na coluna comportamento, ja na forma de chave(). */
+    private static final Map<String, String> COMPORTAMENTOS = new HashMap<>();
+    /** Textos de preenchimento que nao identificam ninguem (forma de chave()). */
+    private static final Set<String> SEM_INFORMACAO = new HashSet<>(Arrays.asList(
+            "naoinformado", "naoinformada", "naodeclarado", "naodeclarada", "ignorado", "ignorada",
+            "desconhecido", "desconhecida", "naoconsta", "semregistro", "semdados",
+            "semidentificacao", "naoidentificado", "naoidentificada", "ni", "nc", "nd"));
+
+    private static void comportamentos(String codigo, String... valores) {
+        for (String v : valores) COMPORTAMENTOS.put(v, codigo);
+    }
 
     static {
+        comportamentos("RESISTENTE_ATIVO", "resistenteativo", "resistenteativa", "resistenteativoa",
+                "resistentesativos", "resistentesativas", "resistativo", "resistativa",
+                "resistenciaativa", "ativo", "ativa", "ativos", "ativas", "ra");
+        comportamentos("RESISTENTE_PASSIVO", "resistentepassivo", "resistentepassiva",
+                "resistentepassivoa", "resistentespassivos", "resistentespassivas", "resistpassivo",
+                "resistpassiva", "resistenciapassiva", "passivo", "passiva", "passivos", "passivas",
+                "rp");
+        comportamentos("OBEDIENTE", "obediente", "obedientes", "obediencia", "o");
         LIMITES.put("nome", 150);
         LIMITES.put("alcunha", 100);
         LIMITES.put("cpf", 14);
@@ -104,6 +129,7 @@ final class Importador {
         final List<JSONObject> passagens = new ArrayList<>();
         final List<JSONObject> veiculos = new ArrayList<>();
         int linha;
+        String conferir; // motivo para conferir manualmente (parecida com outra do arquivo)
 
         String rotulo() {
             String n = campos.get("nome");
@@ -515,7 +541,9 @@ final class Importador {
     /** Junta linhas/itens em fichas, sem repetir a mesma pessoa. */
     private static class Construtor {
         final Leitura l;
-        final Map<String, Rascunho> porChave = new LinkedHashMap<>();
+        final List<Rascunho> todas = new ArrayList<>();
+        final Map<String, Rascunho> porCpf = new HashMap<>();
+        final Map<String, List<Rascunho>> porNomeMae = new HashMap<>();
         Rascunho anterior;
 
         Construtor(Leitura l) {
@@ -581,31 +609,69 @@ final class Importador {
                 }
                 campos.put(c, cortar(v, c, linha));
             }
+            String cpf = digitos(campos.get("cpf"));
             boolean temPessoa = campos.containsKey("nome") || campos.containsKey("alcunha");
             if (!temPessoa) {
                 if (!campos.containsKey("cpf") && anterior != null) return anterior; // continuacao
-                Rascunho r = campos.containsKey("cpf") ? porChave.get("c:" + digitos(campos.get("cpf"))) : null;
+                if (anterior != null && !cpf.isEmpty()
+                        && cpf.equals(digitos(anterior.campos.get("cpf")))) {
+                    return anterior;
+                }
+                Rascunho r = porCpf.get(cpf);
                 if (r != null) return r;
                 l.aviso("Linha " + linha + ": sem nome nem alcunha. Ignorada.");
                 return null;
             }
-            String k = chavePessoa(campos);
-            Rascunho r = porChave.get(k);
+            if (!cpf.isEmpty() && !cpfValido(cpf)) {
+                l.aviso("Linha " + linha + ": CPF " + campos.get("cpf") + " inválido (importado assim "
+                        + "mesmo, mas não serve para identificar a pessoa). Conferir manualmente.");
+            }
+            Rascunho r = porCpf.get(cpf);
+            String nomeMae = chave(campos.get("nome")) + "|" + chave(campos.get("mae"));
+            if (r == null && porNomeMae.containsKey(nomeMae)) {
+                for (Rascunho o : porNomeMae.get(nomeMae)) {
+                    if (comparar(campos, o.campos) == Identidade.MESMA) {
+                        r = o;
+                        break;
+                    }
+                }
+            }
             if (r == null) {
-                if (porChave.size() >= MAX_FICHAS) {
+                if (todas.size() >= MAX_FICHAS) {
                     l.aviso("Limite de " + MAX_FICHAS + " fichas por importação: o restante foi ignorado.");
+                    anterior = null; // as linhas seguintes nao podem cair na ficha de outra pessoa
                     return null;
                 }
                 r = new Rascunho();
                 r.linha = linha;
-                porChave.put(k, r);
+                todas.add(r);
             }
             for (Map.Entry<String, String> e : campos.entrySet()) {
                 String atual = r.campos.get(e.getKey());
                 if (atual == null || atual.isEmpty()) r.campos.put(e.getKey(), e.getValue());
             }
+            if (cpfValido(cpf)) porCpf.put(cpf, r);
+            acrescentar(porNomeMae, chave(r.campos.get("nome")) + "|" + chave(r.campos.get("mae")), r);
             anterior = r;
             return r;
+        }
+
+        private static void acrescentar(Map<String, List<Rascunho>> mapa, String k, Rascunho r) {
+            List<Rascunho> lista = mapa.get(k);
+            if (lista == null) mapa.put(k, lista = new ArrayList<>());
+            if (!lista.contains(r)) lista.add(r);
+        }
+
+        private static boolean identicas(Rascunho a, Rascunho b) {
+            try {
+                return mesmosDados(a.campos, b.campos) && mesmosDados(b.campos, a.campos)
+                        && contidos(a.passagens, new JSONArray(b.passagens), CAMPOS_PASSAGEM)
+                        && contidos(b.passagens, new JSONArray(a.passagens), CAMPOS_PASSAGEM)
+                        && contidos(a.veiculos, new JSONArray(b.veiculos), CAMPOS_VEICULO)
+                        && contidos(b.veiculos, new JSONArray(a.veiculos), CAMPOS_VEICULO);
+            } catch (JSONException e) {
+                return false;
+            }
         }
 
         void passagem(Rascunho r, String reds, String data, String natureza) {
@@ -666,8 +732,39 @@ final class Importador {
             return v;
         }
 
+        /** Retira fichas repetidas (conteudo identico) e marca as parecidas para conferir. */
         void concluir() {
-            l.fichas.addAll(porChave.values());
+            Map<String, List<Rascunho>> porNome = new HashMap<>();
+            Map<String, List<Rascunho>> porAlcunha = new HashMap<>();
+            for (Rascunho r : todas) {
+                String nome = chave(r.campos.get("nome"));
+                String alcunha = chave(r.campos.get("alcunha"));
+                Set<Rascunho> outras = new LinkedHashSet<>();
+                if (porNome.containsKey(nome)) outras.addAll(porNome.get(nome));
+                if (porAlcunha.containsKey(alcunha)) outras.addAll(porAlcunha.get(alcunha));
+                Rascunho igual = null, parecida = null;
+                for (Rascunho o : outras) {
+                    if (identicas(r, o)) {
+                        igual = o;
+                        break;
+                    }
+                    if (parecida == null && comparar(r.campos, o.campos) == Identidade.AMBIGUA) {
+                        parecida = o;
+                    }
+                }
+                if (igual != null) {
+                    l.aviso(r.rotulo() + ": repete a linha " + igual.linha + " e não será importada de novo.");
+                    continue;
+                }
+                if (parecida != null) {
+                    r.conferir = "parecida com a linha " + parecida.linha + " do arquivo, sem dados "
+                            + "suficientes para confirmar que é a mesma pessoa; ficaram separadas.";
+                    l.aviso("Conferir manualmente - " + r.rotulo() + ": " + r.conferir);
+                }
+                l.fichas.add(r);
+                if (!nome.isEmpty()) acrescentar(porNome, nome, r);
+                if (!alcunha.isEmpty()) acrescentar(porAlcunha, alcunha, r);
+            }
             for (Rascunho r : l.fichas) {
                 l.qtdPassagens += r.passagens.size();
                 l.qtdVeiculos += r.veiculos.size();
@@ -690,13 +787,71 @@ final class Importador {
         return Normalizer.normalize(valor(s), Normalizer.Form.NFD).replaceAll("\\p{M}", "");
     }
 
-    /** Mesma pessoa: mesmo CPF; sem CPF, mesmo nome e mesma mae. */
-    static String chavePessoa(Map<String, String> campos) {
-        String cpf = digitos(campos.get("cpf"));
-        if (cpf.length() == 11) return "c:" + cpf;
-        String nome = valor(campos.get("nome"));
-        if (nome.isEmpty()) return "a:" + chave(campos.get("alcunha"));
-        return "n:" + chave(nome) + "|" + chave(campos.get("mae"));
+    enum Identidade { MESMA, AMBIGUA, DIFERENTE }
+
+    /**
+     * Duas fichas sao da mesma pessoa? So com CPF valido igual, ou (sem CPF) com nome
+     * e mae preenchidos e iguais. CPFs diferentes, ou CPF de um lado so, nunca unem.
+     * AMBIGUA: nao unir, mas pedir conferencia manual.
+     */
+    static Identidade comparar(Map<String, String> a, Map<String, String> b) {
+        String cpfA = digitos(a.get("cpf")), cpfB = digitos(b.get("cpf"));
+        String nomeA = identificador(a.get("nome")), nomeB = identificador(b.get("nome"));
+        String maeA = identificador(a.get("mae")), maeB = identificador(b.get("mae"));
+        boolean mesmoNome = !nomeA.isEmpty() && nomeA.equals(nomeB);
+        boolean mesmaMae = !maeA.isEmpty() && maeA.equals(maeB);
+        if (!cpfA.isEmpty() && !cpfB.isEmpty()) {
+            if (!cpfA.equals(cpfB)) {
+                return mesmoNome && mesmaMae ? Identidade.AMBIGUA : Identidade.DIFERENTE;
+            }
+            if (cpfValido(cpfA) || (mesmoNome && mesmaMae)) return Identidade.MESMA;
+            return Identidade.AMBIGUA;
+        }
+        if (!maeA.isEmpty() && !maeB.isEmpty() && !mesmaMae) return Identidade.DIFERENTE;
+        if (mesmoNome) {
+            return mesmaMae && cpfA.equals(cpfB) ? Identidade.MESMA : Identidade.AMBIGUA;
+        }
+        // So a alcunha em comum: nunca une.
+        String alcunha = chave(a.get("alcunha"));
+        if ((nomeA.isEmpty() || nomeB.isEmpty()) && !alcunha.isEmpty()
+                && alcunha.equals(chave(b.get("alcunha")))) {
+            return Identidade.AMBIGUA;
+        }
+        return Identidade.DIFERENTE;
+    }
+
+    /** Nome ou mae para comparacao; "nao informado" e semelhantes contam como vazio. */
+    private static String identificador(String s) {
+        String k = chave(s);
+        return SEM_INFORMACAO.contains(k) ? "" : k;
+    }
+
+    /**
+     * A ficha gravada ja tem os dados pessoais lidos do arquivo? Nome, alcunha, CPF,
+     * RG e filiacao precisam ser iguais (inclusive vazios); os demais campos so
+     * precisam conferir quando o arquivo os traz.
+     */
+    static boolean mesmosDados(Map<String, String> arquivo, Map<String, String> gravada) {
+        for (String c : CAMPOS) {
+            String a = chave(arquivo.get(c));
+            boolean opcional = c.equals("endereco") || c.equals("comportamento")
+                    || c.equals("observacoes");
+            if (opcional && a.isEmpty()) continue;
+            if (!a.equals(chave(gravada.get(c)))) return false;
+        }
+        return true;
+    }
+
+    /** 11 digitos, nao todos iguais e com os dois digitos verificadores corretos. */
+    static boolean cpfValido(String cpf) {
+        String d = digitos(cpf);
+        if (d.length() != 11 || d.matches("(\\d)\\1{10}")) return false;
+        for (int n = 9; n <= 10; n++) {
+            int soma = 0;
+            for (int i = 0; i < n; i++) soma += (d.charAt(i) - '0') * (n + 1 - i);
+            if ((soma * 10) % 11 % 10 != d.charAt(n) - '0') return false;
+        }
+        return true;
     }
 
     static String digitos(String s) {
@@ -728,13 +883,10 @@ final class Importador {
         return d.substring(0, 3) + "." + d.substring(3, 6) + "." + d.substring(6, 9) + "-" + d.substring(9);
     }
 
+    /** Valor da lista aceita; "" se vazio; null se desconhecido (o chamador avisa). */
     static String comportamento(String v) {
         String k = chave(v);
-        if (k.isEmpty()) return "";
-        if (k.contains("ativo") || k.equals("ra")) return "RESISTENTE_ATIVO";
-        if (k.contains("passivo") || k.equals("rp")) return "RESISTENTE_PASSIVO";
-        if (k.startsWith("obedien") || k.equals("o")) return "OBEDIENTE";
-        return null;
+        return k.isEmpty() ? "" : COMPORTAMENTOS.get(k);
     }
 
     /** dd/mm/aaaa a partir de dd/mm/aa, aaaa-mm-dd ou data numerica do Excel. */
@@ -775,46 +927,48 @@ final class Importador {
     static class Relatorio {
         int criadas, atualizadas, iguais;
         final List<String> erros = new ArrayList<>();
+        final List<String> conferir = new ArrayList<>();
         String interrompido;
     }
 
     /**
-     * Envia as fichas. Pessoa que ja existe no servidor (mesmo CPF, ou mesmo nome e
-     * mae) nao e duplicada: o arquivo so completa campos vazios e acrescenta
-     * passagens e veiculos novos. Nada que ja estava gravado e apagado.
+     * Envia as fichas. Pessoa que ja existe no servidor (mesmo CPF valido, ou nome e
+     * mae preenchidos e iguais, sem CPF) nao e duplicada: o arquivo so completa campos
+     * vazios e acrescenta passagens e veiculos novos. Ficha com conteudo identico nao
+     * e criada de novo. Casos duvidosos ficam separados e vao para "conferir
+     * manualmente". Nada que ja estava gravado e apagado.
      */
     static Relatorio enviar(List<Rascunho> fichas, Progresso progresso) throws IOException {
         Relatorio rel = new Relatorio();
-        Map<String, String> porCpf = new HashMap<>();
-        Map<String, List<String>> porNome = new HashMap<>();
+        Indice indice = new Indice();
         JSONArray existentes = Api.listar("");
         for (int i = 0; existentes != null && i < existentes.length(); i++) {
             JSONObject e = existentes.optJSONObject(i);
-            String cpf = digitos(e.optString("cpf"));
-            if (cpf.length() == 11) porCpf.put(cpf, e.optString("id"));
-            String n = chave(e.optString("nome"));
-            if (!n.isEmpty()) {
-                List<String> ids = porNome.get(n);
-                if (ids == null) porNome.put(n, ids = new ArrayList<>());
-                ids.add(e.optString("id"));
-            }
+            if (e != null) indice.indexar(e);
         }
         int feitos = 0;
         for (Rascunho r : fichas) {
             progresso.passo(feitos++, fichas.size());
             try {
-                JSONObject existente = procurar(r, porCpf, porNome);
-                if (existente == null) {
+                Achado a = procurar(r, indice);
+                if (a.ficha == null) {
                     JSONObject nova = Api.salvar(null, r.paraJson());
                     rel.criadas++;
-                    String cpf = digitos(r.campos.get("cpf"));
-                    if (cpf.length() == 11) porCpf.put(cpf, nova.optString("id"));
-                } else if (mesclar(existente, r)) {
-                    Api.salvar(existente.getString("id"), corpo(existente));
-                    rel.atualizadas++;
-                } else {
+                    indice.indexar(nova);
+                } else if (a.identica) {
                     rel.iguais++;
+                } else {
+                    String id = a.ficha.getString("id");
+                    indice.abertas.remove(id); // se a gravacao falhar, le de novo do servidor
+                    if (mesclar(a.ficha, r)) {
+                        indice.indexar(Api.salvar(id, corpo(a.ficha)));
+                        rel.atualizadas++;
+                    } else {
+                        rel.iguais++;
+                    }
                 }
+                String conferir = a.conferir != null ? a.conferir : r.conferir;
+                if (conferir != null) rel.conferir.add(r.rotulo() + ": " + conferir);
             } catch (Api.ErroApi e) {
                 if (e.status == 401 || e.status == 403) throw e;
                 rel.erros.add(r.rotulo() + ": " + e.getMessage());
@@ -829,21 +983,110 @@ final class Importador {
         return rel;
     }
 
-    private static JSONObject procurar(Rascunho r, Map<String, String> porCpf,
-                                       Map<String, List<String>> porNome) throws IOException {
+    /** Fichas do servidor por CPF, nome e alcunha; guarda as ja abertas nesta importacao. */
+    private static class Indice {
+        final Map<String, Set<String>> porCpf = new HashMap<>();
+        final Map<String, Set<String>> porNome = new HashMap<>();
+        final Map<String, Set<String>> porAlcunha = new HashMap<>();
+        final Map<String, JSONObject> abertas = new HashMap<>();
+
+        void indexar(JSONObject f) {
+            String id = f.optString("id");
+            String cpf = digitos(f.optString("cpf"));
+            if (cpf.length() == 11) guardar(porCpf, cpf, id);
+            guardar(porNome, chave(f.optString("nome")), id);
+            guardar(porAlcunha, chave(f.optString("alcunha")), id);
+        }
+
+        private static void guardar(Map<String, Set<String>> mapa, String k, String id) {
+            if (k.isEmpty()) return;
+            Set<String> ids = mapa.get(k);
+            if (ids == null) mapa.put(k, ids = new LinkedHashSet<>());
+            ids.add(id);
+        }
+
+        JSONObject obter(String id) throws IOException {
+            JSONObject f = abertas.get(id);
+            if (f == null) abertas.put(id, f = Api.obter(id));
+            return f;
+        }
+    }
+
+    /** Resultado da procura de uma ficha do arquivo no servidor. */
+    private static class Achado {
+        JSONObject ficha;   // null = criar ficha nova
+        boolean identica;   // o servidor ja tem todo o conteudo: nao gravar nada
+        String conferir;    // motivo para conferir manualmente
+    }
+
+    private static Achado procurar(Rascunho r, Indice indice) throws IOException, JSONException {
+        Achado a = new Achado();
         String cpf = digitos(r.campos.get("cpf"));
-        if (cpf.length() == 11) {
-            String id = porCpf.get(cpf);
-            return id == null ? null : Api.obter(id);
+        Set<String> mesmoCpf = cpfValido(cpf) ? indice.porCpf.get(cpf) : null;
+        if (mesmoCpf != null) {
+            a.ficha = indice.obter(mesmoCpf.iterator().next());
+            if (mesmoCpf.size() > 1) {
+                a.conferir = "há mais de uma ficha cadastrada com este CPF; só uma delas foi completada.";
+            }
+            return a;
         }
         String nome = chave(r.campos.get("nome"));
-        List<String> ids = nome.isEmpty() ? null : porNome.get(nome);
-        if (ids == null) return null;
-        for (String id : ids) {
-            JSONObject f = Api.obter(id);
-            if (chave(f.optString("mae")).equals(chave(r.campos.get("mae")))) return f;
+        String alcunha = chave(r.campos.get("alcunha"));
+        Set<String> ids = new LinkedHashSet<>();
+        if (!nome.isEmpty() && indice.porNome.containsKey(nome)) ids.addAll(indice.porNome.get(nome));
+        if (!alcunha.isEmpty() && indice.porAlcunha.containsKey(alcunha)) {
+            ids.addAll(indice.porAlcunha.get(alcunha));
         }
-        return null;
+        JSONObject identica = null;
+        String parecida = null;
+        for (String id : ids) {
+            JSONObject f = indice.obter(id);
+            Map<String, String> campos = camposDe(f);
+            Identidade i = comparar(r.campos, campos);
+            if (i == Identidade.MESMA) {
+                a.ficha = f;
+                return a;
+            }
+            if (identica == null && mesmosDados(r.campos, campos)
+                    && contidos(r.passagens, f.optJSONArray("passagens"), CAMPOS_PASSAGEM)
+                    && contidos(r.veiculos, f.optJSONArray("veiculos"), CAMPOS_VEICULO)) {
+                identica = f;
+            }
+            if (i == Identidade.AMBIGUA && parecida == null) {
+                parecida = f.optString("nome").isEmpty() ? f.optString("alcunha") : f.optString("nome");
+            }
+        }
+        if (identica != null) {
+            a.ficha = identica;
+            a.identica = true;
+        } else if (parecida != null) {
+            a.conferir = "criada como ficha separada, mas já existe ficha parecida (" + parecida
+                    + "). Verifique se é a mesma pessoa.";
+        }
+        return a;
+    }
+
+    private static Map<String, String> camposDe(JSONObject f) {
+        Map<String, String> m = new HashMap<>();
+        for (String c : CAMPOS) m.put(c, f.optString(c));
+        return m;
+    }
+
+    /** true se todos os itens (passagens ou veiculos) do arquivo ja estao na lista gravada. */
+    private static boolean contidos(List<JSONObject> itens, JSONArray gravados, String[] campos)
+            throws JSONException {
+        for (JSONObject item : itens) {
+            boolean achou = false;
+            for (int i = 0; gravados != null && i < gravados.length() && !achou; i++) {
+                JSONObject g = gravados.getJSONObject(i);
+                achou = true;
+                for (String c : campos) {
+                    if (!item.optString(c).trim().equalsIgnoreCase(g.optString(c).trim())) achou = false;
+                }
+            }
+            if (!achou) return false;
+        }
+        return true;
     }
 
     /** Completa a ficha existente; devolve true se mudou algo. */

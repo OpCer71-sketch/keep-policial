@@ -36,7 +36,7 @@ public class ListaActivity extends BaseActivity {
     private View progresso;
     /** Atualiza a lista e a faixa de estado quando a sincronizacao progride. */
     private final Sincronizador.Ouvinte aoSincronizar = () -> ui.post(() -> {
-        if (isFinishing() || isDestroyed()) return;
+        if (isFinishing() || isDestroyed() || voltarAoLogin()) return;
         atualizarFaixa();
         carregar();
         mostrarAvisosDeSincronia();
@@ -94,6 +94,7 @@ public class ListaActivity extends BaseActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!encerrando && voltarAoLogin()) return;
         if (Sessao.ativa()) {
             Sincronizador.ouvir(aoSincronizar);
             carregar();
@@ -111,6 +112,19 @@ public class ListaActivity extends BaseActivity {
     protected void onPause() {
         Sincronizador.deixarDeOuvir(aoSincronizar);
         super.onPause();
+    }
+
+    /** Sessao recusada pelo servidor (senha trocada, expirada ou acesso revogado). */
+    private boolean voltarAoLogin() {
+        if (Sessao.ativa() && !Sessao.precisaLogin) return false;
+        String motivo = Sessao.motivoEncerramento;
+        Sessao.motivoEncerramento = null;
+        if (Sessao.ativa()) Api.encerrarSessao(this);
+        android.widget.Toast.makeText(this, motivo != null ? motivo : "Faça login novamente.",
+                android.widget.Toast.LENGTH_LONG).show();
+        encerrando = true;
+        irParaLogin();
+        return true;
     }
 
     // -- faixa de estado (offline / pendencias) ---------------------------------------
@@ -181,10 +195,13 @@ public class ListaActivity extends BaseActivity {
                 .setTitle("Alterações recusadas")
                 .setView(textoRolavel(sb + "\nO que foi recusado fica guardado aqui e NÃO é reenviado. "
                         + "Corrija a ficha e salve de novo, ou descarte."))
-                .setPositiveButton("Descartar todas", (d, w) -> {
-                    for (long seq : ids) a.removerOp(seq);
+                .setPositiveButton("Descartar todas", (d, w) -> emSegundoPlano(() -> {
+                    Repositorio.descartarRecusadas(this, ids);
+                    return true;
+                }, ok -> {
                     atualizarFaixa();
-                })
+                    carregar();
+                }))
                 .setNegativeButton("Fechar", null)
                 .show();
     }
@@ -199,12 +216,10 @@ public class ListaActivity extends BaseActivity {
         a.limparAvisoPerda();
         new AlertDialog.Builder(this)
                 .setTitle("Dados do aparelho recarregados")
-                .setMessage("Os dados guardados neste celular não puderam ser lidos (isso acontece, "
-                        + "por exemplo, ao restaurar o aparelho). As fichas serão baixadas do "
-                        + "servidor de novo."
-                        + (a.perdidas() > 0 ? "\n\nATENÇÃO: " + a.perdidas() + " alteração(ões) "
-                        + "feita(s) offline e ainda não enviada(s) foram perdidas. Confira as fichas "
-                        + "e refaça o que faltar." : ""))
+                .setMessage(a.perdidas() + " ficha(s) guardada(s) neste celular não puderam ser "
+                        + "lidas (isso acontece, por exemplo, ao restaurar o aparelho). Elas serão "
+                        + "baixadas do servidor de novo. As alterações ainda não enviadas não foram "
+                        + "apagadas.")
                 .setPositiveButton("OK", (d, w) -> Sincronizador.agendar(this))
                 .show();
     }
@@ -223,7 +238,7 @@ public class ListaActivity extends BaseActivity {
             }
             final JSONArray avisos = lista;
             ui.post(() -> {
-                if (isFinishing() || isDestroyed()) {
+                if (isFinishing() || isDestroyed() || voltarAoLogin()) {
                     exibindoAviso = false;
                     return;
                 }
@@ -329,9 +344,11 @@ public class ListaActivity extends BaseActivity {
                         + "Cada linha é uma ficha. Para mais de uma passagem ou veículo, repita a "
                         + "pessoa (mesmo CPF) em outra linha, ou deixe o nome em branco na linha "
                         + "de baixo.\n\n"
-                        + "Quem já está cadastrado (mesmo CPF, ou mesmo nome e mãe) não é "
-                        + "duplicado: o arquivo só completa campos vazios e acrescenta passagens "
-                        + "e veículos novos. Nada é apagado.\n\n"
+                        + "Quem já está cadastrado (mesmo CPF; ou, sem CPF, nome e mãe "
+                        + "preenchidos e iguais) não é duplicado: o arquivo só completa campos "
+                        + "vazios e acrescenta passagens e veículos novos. Nada é apagado. Casos "
+                        + "duvidosos ficam em fichas separadas e aparecem como \"conferir "
+                        + "manualmente\".\n\n"
                         + "Fotos não são importadas.")
                 .setPositiveButton("Escolher arquivo", (d, w) -> escolherArquivo())
                 .setNegativeButton("Cancelar", null)
@@ -421,6 +438,10 @@ public class ListaActivity extends BaseActivity {
                     .append("\nJá estavam iguais: ").append(rel.iguais)
                     .append("\nCom erro: ").append(rel.erros.size());
             for (int i = 0; i < Math.min(30, rel.erros.size()); i++) sb.append("\n• ").append(rel.erros.get(i));
+            if (!rel.conferir.isEmpty()) {
+                sb.append("\n\nConferir manualmente: ").append(rel.conferir.size());
+                for (String s : rel.conferir) sb.append("\n• ").append(s);
+            }
             new AlertDialog.Builder(this)
                     .setTitle("Importação concluída")
                     .setView(textoRolavel(sb.toString()))

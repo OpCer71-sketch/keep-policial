@@ -32,7 +32,14 @@ public final class Api {
     private static final MediaType JPEG = MediaType.get("image/jpeg");
     private static final String MARCA_CERT = "KEEP_IMPRESSAO_DIFERENTE";
 
+    /** Contexto do aplicativo, para apagar os dados locais quando o acesso e revogado. */
+    private static volatile android.content.Context app;
+
     private Api() {
+    }
+
+    static void iniciar(android.content.Context c) {
+        app = c.getApplicationContext();
     }
 
     public static class ErroApi extends IOException {
@@ -41,6 +48,13 @@ public final class Api {
         ErroApi(int status, String mensagem) {
             super(mensagem);
             this.status = status;
+        }
+    }
+
+    /** O usuario foi desativado ou excluido no servidor. */
+    public static class ErroRevogado extends ErroApi {
+        ErroRevogado(int status, String mensagem) {
+            super(status, mensagem);
         }
     }
 
@@ -150,8 +164,11 @@ public final class Api {
         }
         Request r = new Request.Builder().url(s.base() + "/api/login")
                 .header("X-Keep-Dispositivo", dispositivo())
+                .tag(String.class, usuario)
                 .post(RequestBody.create(corpo.toString(), JSON)).build();
         JSONObject resp = json(c, r, s);
+        Sessao.precisaLogin = false;
+        Sessao.motivoEncerramento = null;
         if (resp.has("endereco_publico")) s.definirAlternativa(resp.optString("endereco_publico"));
         Sessao.cliente = c;
         Sessao.servidor = s;
@@ -192,7 +209,8 @@ public final class Api {
         Request r = new Request.Builder().url(url)
                 .header("Authorization", "Bearer " + Sessao.token)
                 .header("X-Keep-Versao", BuildConfig.VERSION_NAME)
-                .header("X-Keep-Dispositivo", dispositivo()).build();
+                .header("X-Keep-Dispositivo", dispositivo())
+                .tag(String.class, Sessao.usuario).build();
         return json(r).optJSONArray("suspeitos");
     }
 
@@ -217,13 +235,15 @@ public final class Api {
      * Envia a foto. No 4G a conexao oscila: tempos maiores e ate 3 tentativas
      * para falhas de rede (erros de resposta do servidor nao sao repetidos).
      */
-    static String enviarFoto(String idSuspeito, byte[] jpeg) throws IOException {
+    static String enviarFoto(String idSuspeito, byte[] jpeg, String idFoto) throws IOException {
         OkHttpClient lento = Sessao.cliente.newBuilder()
                 .writeTimeout(150, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build();
         IOException ultimo = null;
         for (int tentativa = 1; tentativa <= 3; tentativa++) {
             try {
+                // Mesmo id em todo reenvio: o servidor novo ignora a repeticao.
                 Request r = autenticado("/api/suspeitos/" + idSuspeito + "/fotos")
+                        .header("X-Foto-Id", idFoto)
                         .post(RequestBody.create(jpeg, JPEG)).build();
                 return json(lento, r, Sessao.servidor).optString("id");
             } catch (ErroApi e) {
@@ -290,7 +310,8 @@ public final class Api {
         return json(new Request.Builder().url(url)
                 .header("Authorization", "Bearer " + Sessao.token)
                 .header("X-Keep-Versao", BuildConfig.VERSION_NAME)
-                .header("X-Keep-Dispositivo", dispositivo()).build());
+                .header("X-Keep-Dispositivo", dispositivo())
+                .tag(String.class, Sessao.usuario).build());
     }
 
     /** Consultas feitas no aparelho (inclusive offline) para o registro de auditoria. */
@@ -329,7 +350,8 @@ public final class Api {
         return new Request.Builder().url(Sessao.servidor.base() + caminho)
                 .header("Authorization", "Bearer " + Sessao.token)
                 .header("X-Keep-Versao", BuildConfig.VERSION_NAME)
-                .header("X-Keep-Dispositivo", dispositivo());
+                .header("X-Keep-Dispositivo", dispositivo())
+                .tag(String.class, Sessao.usuario);
     }
 
     private static Response executar(Request r) throws IOException {
@@ -357,6 +379,32 @@ public final class Api {
      * certificado fixado e o mesmo nos dois, entao a seguranca nao muda.
      */
     private static Response executar(OkHttpClient c, Request r, Servidor s) throws IOException {
+        try {
+            return executarComAlternativa(c, r, s);
+        } catch (ErroRevogado e) {
+            // A etiqueta diz de QUEM era o pedido (a sessao pode ter mudado nesse meio tempo).
+            String usuario = r.tag(String.class);
+            if (usuario != null) revogar(s, usuario, e.getMessage());
+            throw e;
+        }
+    }
+
+    /** Apaga o que este aparelho guarda do usuario revogado e encerra a sessao dele. */
+    private static void revogar(Servidor s, String usuario, String motivo) {
+        android.content.Context c = app;
+        if (c == null || s == null) return;
+        Diag.w("Sessao", "acesso revogado pelo servidor: apagando a copia local", null);
+        LoginOffline.remover(c, s, usuario);
+        Repositorio.revogar(c, usuario + "@" + s.impressao);
+        if (usuario.equalsIgnoreCase(Sessao.usuario) && Sessao.servidor != null
+                && s.impressao.equals(Sessao.servidor.impressao)) {
+            Sessao.encerrar(c);
+            Sessao.motivoEncerramento = motivo;
+        }
+    }
+
+    private static Response executarComAlternativa(OkHttpClient c, Request r, Servidor s)
+            throws IOException {
         try {
             return executarUma(c, r);
         } catch (FalhaConexao e) {
@@ -408,13 +456,19 @@ public final class Api {
         }
         if (!resp.isSuccessful()) {
             String msg = "Erro " + resp.code() + " no servidor.";
+            String codigo = "";
             try {
                 String corpo = resp.body() != null ? resp.body().string() : "";
-                String erro = new JSONObject(corpo).optString("erro");
+                JSONObject o = new JSONObject(corpo);
+                String erro = o.optString("erro");
                 if (!erro.isEmpty()) msg = erro;
+                codigo = o.optString("codigo");
             } catch (Exception ignorado) {
             }
             resp.close();
+            if ((resp.code() == 401 || resp.code() == 403) && "acesso_revogado".equals(codigo)) {
+                throw new ErroRevogado(resp.code(), msg);
+            }
             throw new ErroApi(resp.code(), msg);
         }
         return resp;

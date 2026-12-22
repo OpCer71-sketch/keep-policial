@@ -28,8 +28,43 @@ final class LoginOffline {
     private static final int TENTATIVAS = 5;
     private static final long ESPERA_MS = 15L * 60 * 1000;
     private static final String PREFS = "login_offline";
+    /** Maior hora ja vista pelo app (as chaves dos verificadores tem 22 letras: nao colide). */
+    private static final String MAIOR_HORA = "maior_hora";
+    /** Ajustes pequenos do relogio (rede, fuso) nao contam como atraso. */
+    private static final long TOLERANCIA_MS = 10L * 60 * 1000;
 
     private LoginOffline() {
+    }
+
+    private static SharedPreferences prefs(Context c) {
+        return c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** O relogio do aparelho esta antes de um momento pelo qual o app ja passou. */
+    static boolean relogioAtrasado(Context c) {
+        return System.currentTimeMillis() < prefs(c).getLong(MAIOR_HORA, 0) - TOLERANCIA_MS;
+    }
+
+    static void anotarHora(Context c) {
+        SharedPreferences p = prefs(c);
+        long agora = System.currentTimeMillis();
+        if (agora > p.getLong(MAIOR_HORA, 0) + 60_000) p.edit().putLong(MAIOR_HORA, agora).apply();
+    }
+
+    static void remover(Context c, Servidor s, String usuario) {
+        prefs(c).edit().remove(chaveDe(s, usuario)).apply();
+    }
+
+    /** O prazo offline do dono da copia local ("usuario@impressao") ja venceu? */
+    static boolean prazoVencido(Context c, String dono) {
+        int i = dono.lastIndexOf('@');
+        if (i <= 0) return false;
+        Servidor s = new Servidor();
+        s.impressao = dono.substring(i + 1);
+        JSONObject o = ler(c, s, dono.substring(0, i));
+        if (o == null) return false;
+        long agora = Math.max(System.currentTimeMillis(), prefs(c).getLong(MAIOR_HORA, 0));
+        return agora - o.optLong("ultimo_online") >= JANELA_MS;
     }
 
     private static String chaveDe(Servidor s, String usuario) {
@@ -56,6 +91,8 @@ final class LoginOffline {
 
     /** Guarda o verificador (chamar apos login online bem-sucedido). */
     static void registrar(Context c, Servidor s, String usuario, String senha) {
+        // O servidor acabou de confirmar o acesso: a hora atual passa a ser a referencia.
+        prefs(c).edit().putLong(MAIOR_HORA, System.currentTimeMillis()).apply();
         try {
             byte[] sal = new byte[16];
             new SecureRandom().nextBytes(sal);
@@ -116,6 +153,10 @@ final class LoginOffline {
                     + "entrou neste celular com internet. Conecte-se para o primeiro acesso.");
         }
         long agora = System.currentTimeMillis();
+        if (relogioAtrasado(c) || agora < o.optLong("ultimo_online") - TOLERANCIA_MS) {
+            return new Resultado(false, "O relógio deste celular está atrasado. Ajuste a data e a "
+                    + "hora ou conecte-se à internet para entrar.");
+        }
         if (agora - o.optLong("ultimo_online") >= JANELA_MS) {
             return new Resultado(false, "Faz mais de 3 dias que este celular não confirma o "
                     + "acesso no servidor. Conecte-se à internet para entrar.");
@@ -145,7 +186,10 @@ final class LoginOffline {
             Sessao.nome = o.optString("nome");
             Sessao.papel = o.optString("papel");
             Sessao.destacamento = o.optString("destacamento");
-            Sessao.expiraEm = agora + 10L * 3600 * 1000;
+            // a sessao offline nunca passa do prazo de 72 h
+            Sessao.expiraEm = Math.min(agora + 10L * 3600 * 1000,
+                    o.optLong("ultimo_online") + JANELA_MS);
+            anotarHora(c);
             return new Resultado(true, "");
         } catch (Exception e) {
             return new Resultado(false, "Não foi possível conferir a senha neste aparelho.");

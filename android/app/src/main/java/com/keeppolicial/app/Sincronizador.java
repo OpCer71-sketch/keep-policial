@@ -35,6 +35,8 @@ final class Sincronizador {
     private static final List<String> AVISOS = Collections.synchronizedList(new ArrayList<String>());
     private static final Object CONTROLE = new Object();
     private static boolean rodando, repetir;
+    /** Apos um login automatico recusado por excesso de tentativas, quando tentar de novo. */
+    private static volatile long proximoLogin;
 
     static volatile boolean sincronizando;
     static volatile String ultimoErro;
@@ -106,7 +108,7 @@ final class Sincronizador {
 
     private static void rodada(Context app) {
         ArmazemLocal a = ArmazemLocal.get(app);
-        if (!Sessao.ativa()) return;
+        if (!Sessao.ativa() || Sessao.precisaLogin) return;
         if (!Rede.disponivel(app)) {
             ultimoErro = "Sem conexão";
             Diag.d("Sync", "sem rede: rodada adiada");
@@ -135,8 +137,12 @@ final class Sincronizador {
             Diag.i("Sync", "rodada concluida em " + (System.currentTimeMillis() - inicio) + " ms");
         } catch (Api.ErroApi e) {
             Diag.w("Sync", "servidor respondeu HTTP " + e.status, e);
-            ultimoErro = e.status == 401 ? "Sessão expirada: entre novamente para sincronizar."
-                    : e.getMessage();
+            if (e.status == 401 && !(e instanceof Api.ErroRevogado)) {
+                ultimoErro = "Sessão expirada: entre novamente para sincronizar.";
+                Sessao.pedirLogin(ultimoErro);
+            } else {
+                ultimoErro = e.getMessage();
+            }
         } catch (IOException e) {
             Diag.w("Sync", "rodada interrompida (rede/armazenamento)", e);
             ultimoErro = e.getMessage() != null ? e.getMessage() : "Falha de conexão";
@@ -149,14 +155,32 @@ final class Sincronizador {
     /** Em sessao offline, tenta entrar de verdade (a senha so existe na memoria). */
     private static boolean garantirSessao(Context app) {
         if (!Sessao.offline) return true;
-        if (Sessao.senhaMemoria == null) {
+        final Servidor servidor = Sessao.servidor;
+        final String usuario = Sessao.usuario, senha = Sessao.senhaMemoria;
+        if (senha == null) {
             ultimoErro = "Entre com conexão para sincronizar.";
             return false;
         }
+        if (System.currentTimeMillis() < proximoLogin) return false;
         try {
-            Api.login(Sessao.servidor, Sessao.usuario, Sessao.senhaMemoria);
+            Api.login(servidor, usuario, senha);
             Sessao.guardar(app);
+            LoginOffline.registrar(app, servidor, usuario, senha);
             return true;
+        } catch (Api.ErroRevogado e) {
+            ultimoErro = e.getMessage();  // a Api ja apagou os dados e encerrou a sessao
+            return false;
+        } catch (Api.ErroApi e) {
+            ultimoErro = e.getMessage();
+            if (e.status == 429) {
+                proximoLogin = System.currentTimeMillis() + 15L * 60 * 1000;
+            } else if (e.status >= 400 && e.status < 500 && e.status != 408) {
+                // Senha trocada ou recusada: repetir so bloquearia o usuario no servidor.
+                LoginOffline.remover(app, servidor, usuario);
+                ultimoErro = "O servidor não aceitou o acesso: entre novamente para sincronizar.";
+                Sessao.pedirLogin(ultimoErro);
+            }
+            return false;
         } catch (IOException e) {
             ultimoErro = e.getMessage();
             return false;
@@ -168,17 +192,37 @@ final class Sincronizador {
     private static void enviarFila(Context app, ArmazemLocal a) throws IOException {
         String dono = Repositorio.dono();
         List<ArmazemLocal.Op> consultas = new ArrayList<>();
-        for (ArmazemLocal.Op op : a.fila(dono)) {
-            if (op.permanente) continue;
-            if (op.tipo.equals("CONSULTA")) {
-                consultas.add(op);
-                continue;
+        Set<String> adiadas = new HashSet<>();
+        boolean adiou = false, gravou = false;
+        // A lista so da a ordem: cada op e relida do banco na hora de enviar.
+        for (ArmazemLocal.Op resumo : a.fila(dono)) {
+            ArmazemLocal.Op op;
+            synchronized (Repositorio.TRAVA) {
+                op = a.op(resumo.seq);
+                if (op == null || op.permanente) continue;
+                if (op.ilegivel) {
+                    // falha passageira: fica na fila e segura o resto da mesma ficha
+                    if (!op.tipo.equals("CONSULTA")) adiadas.add(op.fichaId);
+                    continue;
+                }
+                if (op.tipo.equals("CONSULTA")) {
+                    consultas.add(op);
+                    continue;
+                }
+                if (adiadas.contains(op.fichaId)) continue;
+                // fotos so depois que o servidor confirmar que a ficha nova existe
+                if ((op.tipo.equals("FOTO_ADD") || op.tipo.equals("FOTO_DEL"))
+                        && fichaAindaNova(a, dono, op.fichaId)) {
+                    adiou = true;
+                    continue;
+                }
+                EM_ENVIO.add(op.seq);
             }
-            EM_ENVIO.add(op.seq);
             try {
                 executar(app, a, op, dono);
+                if (op.tipo.equals("SALVAR")) gravou = true;
             } catch (Api.ErroApi e) {
-                if (e.status == 401) throw e;
+                if (e.status == 401 || e instanceof Api.ErroRevogado) throw e;
                 if (e.status >= 400 && e.status < 500 && e.status != 408 && e.status != 429) {
                     // O servidor recusou este dado: nao adianta repetir nem pode sumir em silencio.
                     Diag.w("Sync", "op " + op.tipo + " (seq " + op.seq + ") RECUSADA, HTTP " + e.status
@@ -193,6 +237,19 @@ final class Sincronizador {
             }
         }
         enviarConsultas(a, consultas);
+        if (adiou && gravou) {
+            synchronized (CONTROLE) {
+                repetir = true;  // a ficha acabou de ser criada: agora as fotos podem ir
+            }
+        }
+    }
+
+    /** Ha criacao desta ficha ainda nao confirmada pelo servidor (pendente ou recusada)? */
+    private static boolean fichaAindaNova(ArmazemLocal a, String dono, String fichaId) {
+        for (ArmazemLocal.Op o : a.salvares(dono, fichaId)) {
+            if (o.dados.optBoolean("novo")) return true;
+        }
+        return false;
     }
 
     private static void enviarConsultas(ArmazemLocal a, List<ArmazemLocal.Op> consultas)
@@ -217,7 +274,7 @@ final class Sincronizador {
         try {
             switch (op.tipo) {
                 case "SALVAR":
-                    enviarSalvar(app, a, op, dono);
+                    enviarSalvar(a, op, dono);
                     break;
                 case "FOTO_ADD":
                     enviarFoto(a, op, dono);
@@ -249,11 +306,19 @@ final class Sincronizador {
         }
     }
 
-    private static void enviarSalvar(Context app, ArmazemLocal a, ArmazemLocal.Op op, String dono)
+    private static void enviarSalvar(ArmazemLocal a, ArmazemLocal.Op op, String dono)
             throws IOException, JSONException {
         JSONObject ficha = op.dados.getJSONObject("ficha");
         boolean novo = op.dados.optBoolean("novo");
         String base = op.dados.optString("base");
+        // Criacao ja tentada antes: o servidor pode te-la recebido sem a resposta chegar.
+        boolean repetida = novo && op.dados.optBoolean("tentado");
+        if (novo && !repetida) {
+            synchronized (Repositorio.TRAVA) {
+                op.dados.put("tentado", true);
+                a.atualizarOp(op.seq, op.dados);
+            }
+        }
         JSONObject corpo = new JSONObject();
         for (String k : new String[]{"nome", "alcunha", "cpf", "rg", "endereco", "pai", "mae", "nascimento",
                 "comportamento", "observacoes", "passagens", "veiculos", "cnh_numero",
@@ -264,6 +329,18 @@ final class Sincronizador {
         if (novo) {
             corpo.put("id", op.fichaId);
             resp = Api.salvar(null, corpo);
+            if (repetida) {
+                // Nesse caso o servidor devolve a ficha como estava, sem aplicar este conteudo:
+                // envia como edicao. A base e a criacao, para acusar alteracao de um colega.
+                String criada = resp.optString("criado_em", resp.optString("atualizado_em"));
+                synchronized (Repositorio.TRAVA) {
+                    confirmarCriacao(a, dono, op.fichaId, criada);
+                    op.dados.put("novo", false).put("base", criada);
+                }
+                corpo.remove("id");
+                corpo.put("base_atualizado_em", criada);
+                resp = Api.salvar(op.fichaId, corpo);
+            }
         } else {
             if (!base.isEmpty()) corpo.put("base_atualizado_em", base);
             resp = Api.salvar(op.fichaId, corpo);
@@ -274,22 +351,51 @@ final class Sincronizador {
             AVISOS.add("A ficha de " + resp.optString("nome", "(sem nome)") + " tinha sido alterada "
                     + "por outra pessoa. Sua versão foi aplicada e a anterior ficou no histórico.");
         }
+        String versao = resp.optString("atualizado_em");
         synchronized (Repositorio.TRAVA) {
-            a.removerOp(op.seq);
+            ArmazemLocal.Op atual = a.op(op.seq);
+            if (atual != null) {
+                // so sai da fila se for exatamente o que foi enviado
+                if (atual.ilegivel || atual.dados.toString().equals(op.dados.toString())) {
+                    a.removerOp(op.seq);
+                } else {
+                    atual.dados.put("novo", false).put("base", versao);
+                    a.atualizarOp(op.seq, atual.dados);
+                }
+            }
+            Repositorio.versaoConfirmada(op.fichaId, ficha.optString("atualizado_em"), versao);
             // Se o usuario editou de novo durante o envio, a copia local mais nova prevalece
             // e a proxima alteracao parte da versao que o servidor acabou de gravar.
-            ArmazemLocal.Op proximo = null;
-            for (ArmazemLocal.Op o : a.fila(dono)) {
-                if (o.tipo.equals("SALVAR") && o.fichaId.equals(op.fichaId) && !o.permanente) proximo = o;
+            boolean temProximo = false;
+            for (ArmazemLocal.Op o : a.salvares(dono, op.fichaId)) {
+                if (o.ilegivel) continue;
+                if (o.permanente) {
+                    if (o.seq < op.seq) a.removerOp(o.seq);  // recusada antiga, ja superada
+                    continue;
+                }
+                o.dados.put("novo", false).put("base", versao);
+                a.atualizarOp(o.seq, o.dados);
+                temProximo = true;
             }
-            if (proximo != null) {
-                proximo.dados.put("novo", false).put("base", resp.optString("atualizado_em"));
-                a.atualizarOp(proximo.seq, proximo.dados);
-                return;
-            }
+            // excluida durante o envio, ou sessao encerrada/trocada: nao regrava a copia local
+            if (temProximo || atual == null || !mesmaSessao(dono)) return;
             resp.remove("conflito");
             a.gravarFicha(comFotosPendentes(a, dono, resp), a.fichaTemFila(op.fichaId, dono));
         }
+    }
+
+    /** O servidor confirmou que a ficha existe: nenhum envio dela e mais uma criacao. */
+    private static void confirmarCriacao(ArmazemLocal a, String dono, String fichaId, String base)
+            throws IOException, JSONException {
+        for (ArmazemLocal.Op o : a.salvares(dono, fichaId)) {
+            if (o.ilegivel) continue;
+            o.dados.put("novo", false).put("base", base);
+            a.atualizarOp(o.seq, o.dados);
+        }
+    }
+
+    private static boolean mesmaSessao(String dono) {
+        return Sessao.ativa() && dono.equals(Repositorio.dono());
     }
 
     /** A ficha vinda do servidor nao conhece as fotos ainda por enviar: reinclui as locais. */
@@ -300,7 +406,7 @@ final class Sincronizador {
         Set<String> remover = new HashSet<>();
         List<String> locais = new ArrayList<>();
         for (ArmazemLocal.Op o : a.fila(dono)) {
-            if (!o.fichaId.equals(id) || o.permanente) continue;
+            if (!o.fichaId.equals(id) || o.permanente || o.ilegivel) continue;
             if (o.tipo.equals("FOTO_DEL")) remover.add(o.dados.optString("foto"));
             if (o.tipo.equals("FOTO_ADD")) locais.add(o.dados.optString("local"));
         }
@@ -316,17 +422,37 @@ final class Sincronizador {
     private static void enviarFoto(ArmazemLocal a, ArmazemLocal.Op op, String dono)
             throws IOException, JSONException {
         String local = op.dados.optString("local");
-        byte[] jpeg = a.lerFoto(Repositorio.PASTA_PEND, local.replace("local:", ""));
+        String idLocal = local.replace("local:", "");
+        byte[] jpeg;
+        try {
+            jpeg = a.lerFotoConferindo(Repositorio.PASTA_PEND, idLocal);
+        } catch (Cofre.FalhaCofre e) {
+            if (!e.transitorio) a.marcarErro(op.seq, "Foto ilegível no aparelho", true);
+            return;  // falha passageira: fica na fila
+        }
         if (jpeg == null) {
             Diag.e("Sync", "foto pendente sumiu do aparelho (seq " + op.seq + ")", null);
             a.marcarErro(op.seq, "Foto perdida no aparelho", true);
             return;
         }
-        String idServidor = Api.enviarFoto(op.fichaId, jpeg);
+        String idServidor = Api.enviarFoto(op.fichaId, jpeg, idLocal);
         synchronized (Repositorio.TRAVA) {
-            a.gravarFoto(Repositorio.PASTA_CACHE, idServidor, jpeg);
-            a.apagarFoto(Repositorio.PASTA_PEND, local.replace("local:", ""));
             JSONObject f = a.ficha(op.fichaId);
+            if (a.op(op.seq) == null) {
+                // Removida durante o envio. Se a ficha continua existindo, apaga tambem no servidor.
+                if (f != null && !idServidor.isEmpty()) {
+                    a.enfileirar(dono, "FOTO_DEL", op.fichaId, new JSONObject().put("foto", idServidor));
+                    synchronized (CONTROLE) {
+                        repetir = true;
+                    }
+                }
+                return;
+            }
+            Repositorio.fotoEnviada(local, idServidor);
+            a.removerOp(op.seq);
+            a.apagarFoto(Repositorio.PASTA_PEND, idLocal);
+            if (!mesmaSessao(dono)) return;
+            a.gravarFoto(Repositorio.PASTA_CACHE, idServidor, jpeg);
             if (f != null) {
                 JSONArray fotos = f.optJSONArray("fotos");
                 JSONArray nova = new JSONArray();
@@ -334,10 +460,7 @@ final class Sincronizador {
                     nova.put(local.equals(fotos.optString(i)) ? idServidor : fotos.optString(i));
                 }
                 f.put("fotos", nova);
-                a.removerOp(op.seq);
                 a.gravarFicha(f, a.fichaTemFila(op.fichaId, dono));
-            } else {
-                a.removerOp(op.seq);
             }
         }
     }
@@ -345,7 +468,7 @@ final class Sincronizador {
     private static void finalizar(ArmazemLocal a, ArmazemLocal.Op op, String dono) throws IOException {
         synchronized (Repositorio.TRAVA) {
             a.removerOp(op.seq);
-            JSONObject f = a.ficha(op.fichaId);
+            JSONObject f = mesmaSessao(dono) ? a.ficha(op.fichaId) : null;
             if (f != null) {
                 JSONArray fotos = f.optJSONArray("fotos");
                 JSONArray nova = new JSONArray();
@@ -366,6 +489,12 @@ final class Sincronizador {
 
     private static void receber(Context app, ArmazemLocal a) throws IOException {
         String dono = Repositorio.dono();
+        if ("1".equals(a.meta("recarregar"))) {
+            // ficha ilegivel descartada ou alteracao recusada desistida: baixa tudo de novo
+            a.meta("recarregar", "0");
+            a.meta("cursor", "");
+            a.meta("excl", "0");
+        }
         String cursor = a.meta("cursor");
         String excl = a.meta("excl");
         if (cursor == null) cursor = "";
@@ -378,6 +507,7 @@ final class Sincronizador {
                 JSONObject f = fichas.optJSONObject(i);
                 if (f == null) continue;
                 synchronized (Repositorio.TRAVA) {
+                    if (!mesmaSessao(dono)) return;
                     // Ficha com alteracao local ainda por enviar nao e sobrescrita.
                     if (!a.fichaTemFila(f.optString("id"), dono)) a.gravarFicha(f, false);
                 }
@@ -391,8 +521,11 @@ final class Sincronizador {
             }
             cursor = r.optString("cursor", cursor);
             exclusao = r.optInt("excl", exclusao);
-            a.meta("cursor", cursor);
-            a.meta("excl", String.valueOf(exclusao));
+            synchronized (Repositorio.TRAVA) {
+                if (!mesmaSessao(dono)) return;
+                a.meta("cursor", cursor);
+                a.meta("excl", String.valueOf(exclusao));
+            }
             mais = r.optBoolean("mais");
             notificar();
         } while (mais);

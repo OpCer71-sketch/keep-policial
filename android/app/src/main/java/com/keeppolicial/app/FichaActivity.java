@@ -55,6 +55,8 @@ public class FichaActivity extends BaseActivity {
     private final List<Foto> fotos = new ArrayList<>();
     private final Set<String> fotosRemovidas = ConcurrentHashMap.newKeySet();
     private String fotografia = "";
+    /** "atualizado_em" da ficha que preencheu a tela (base para detectar edicao de um colega). */
+    private String baseTela;
     private boolean ocupado;
 
     private LinearLayout llFotos, llPassagens, llVeiculos;
@@ -136,6 +138,19 @@ public class FichaActivity extends BaseActivity {
             desenharFotos();
             fotografia = montarJson().toString();
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle estado) {
+        super.onSaveInstanceState(estado);
+        if (baseTela != null) estado.putString("base", baseTela);
+    }
+
+    /** Tela recriada: os campos voltam como estavam, entao a base tambem e a de antes. */
+    @Override
+    protected void onRestoreInstanceState(Bundle estado) {
+        super.onRestoreInstanceState(estado);
+        baseTela = estado.getString("base", baseTela);
     }
 
     // -- carregar / preencher ----------------------------------------------
@@ -249,6 +264,7 @@ public class FichaActivity extends BaseActivity {
 
     private void preencher(JSONObject f) {
         id = f.optString("id");
+        baseTela = f.optString("atualizado_em");
         setTitle("Ficha do suspeito");
         etNome.setText(f.optString("nome"));
         etAlcunha.setText(f.optString("alcunha"));
@@ -878,9 +894,9 @@ public class FichaActivity extends BaseActivity {
         final List<byte[]> novas = new ArrayList<>();
         for (Foto f : fotos) if (f.jpeg != null) novas.add(f.jpeg);
         final List<String> remover = new ArrayList<>(fotosRemovidas);
-        final String idAtual = id;
+        final String idAtual = id, base = baseTela;
         final Dialog espera = carregando("Salvando...");
-        emSegundoPlano(() -> Repositorio.salvar(this, idAtual, corpo, novas, remover), ficha -> {
+        emSegundoPlano(() -> Repositorio.salvar(this, idAtual, base, corpo, novas, remover), ficha -> {
             espera.dismiss();
             ocupado = false;
             fotosRemovidas.clear();

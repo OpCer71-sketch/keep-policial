@@ -35,13 +35,17 @@ final class ArmazemLocal extends SQLiteOpenHelper {
         long seq;
         String dono, tipo, fichaId, erro;
         boolean permanente;
+        /** Conteudo nao pode ser lido agora (dados vem vazio): nao enviar. */
+        boolean ilegivel;
         JSONObject dados;
     }
 
     private final Context app;
     private final Map<String, JSONObject> cache = new LinkedHashMap<>();
     private boolean carregado;
-    /** true quando os dados locais estavam ilegiveis e foram descartados (avisar o usuario). */
+    /** Apos falha transitoria do Keystore, quando tentar ler de novo as fichas que faltam. */
+    private long proximaLeitura;
+    /** true quando alguma ficha local estava ilegivel e foi descartada (avisar o usuario). */
     private volatile boolean perdaDetectada;
     private volatile int perdidas;
 
@@ -73,43 +77,48 @@ final class ArmazemLocal extends SQLiteOpenHelper {
     // -- fichas ----------------------------------------------------------------
 
     private synchronized void carregarTudo() {
-        if (carregado) return;
+        if (carregado || System.currentTimeMillis() < proximaLeitura) return;
         SQLiteDatabase db = getWritableDatabase();
         List<String> ruins = new ArrayList<>();
+        boolean falhaTransitoria = false;
+        int seguidas = 0;
         try (Cursor c = db.rawQuery("SELECT id, dados FROM fichas", null)) {
-            while (c.moveToNext()) {
+            while (c.moveToNext() && seguidas < 3) {
+                String id = c.getString(0);
+                if (cache.containsKey(id)) continue;
                 try {
                     JSONObject f = new JSONObject(new String(Cofre.decifrar(c.getBlob(1)),
                             StandardCharsets.UTF_8));
-                    cache.put(c.getString(0), f);
-                } catch (Cofre.FalhaCofre | JSONException e) {
-                    ruins.add(c.getString(0));
+                    cache.put(id, f);
+                    seguidas = 0;
+                } catch (Cofre.FalhaCofre e) {
+                    if (e.transitorio) {
+                        falhaTransitoria = true;
+                        seguidas++;
+                    } else {
+                        ruins.add(id);
+                    }
+                } catch (JSONException e) {
+                    ruins.add(id);
                 }
             }
         }
-        if (!ruins.isEmpty()) descartarIlegiveis(db, ruins.size());
-        carregado = true;
+        if (!ruins.isEmpty()) descartarIlegiveis(db, ruins);
+        carregado = !falhaTransitoria;
+        proximaLeitura = falhaTransitoria ? System.currentTimeMillis() + 5_000 : 0;
     }
 
     /**
-     * Dados locais ilegiveis (ex.: a chave do Keystore foi perdida apos restaurar o
-     * aparelho). Nao ha como recuperar: apaga a copia local, avisa e baixa tudo de novo.
+     * Ficha local ilegivel: apaga SO a linha ruim e pede ao sincronizador que baixe de novo.
+     * A fila de envio, as fotos pendentes e as demais fichas nao sao tocadas.
      */
-    private void descartarIlegiveis(SQLiteDatabase db, int quantidade) {
-        int pend = 0;
-        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM fila", null)) {
-            if (c.moveToFirst()) pend = c.getInt(0);
-        }
-        Diag.e("Armazem", "dados locais ilegiveis: " + quantidade + " fichas, " + pend
-                + " envios pendentes serao descartados", null);
-        db.delete("fichas", null, null);
-        db.delete("fila", null, null);
-        db.delete("meta", null, null);
-        cache.clear();
-        apagarArquivos("fotos_cache");
-        apagarArquivos("fotos_pend");
+    private void descartarIlegiveis(SQLiteDatabase db, List<String> ids) {
+        Diag.e("Armazem", ids.size() + " ficha(s) ilegivel(is) no aparelho: serao baixadas de novo",
+                null);
+        for (String id : ids) db.delete("fichas", "id=?", new String[]{id});
+        meta("recarregar", "1");
+        perdidas = ids.size();
         perdaDetectada = true;
-        perdidas = pend;
     }
 
     boolean perdaDetectada() {
@@ -207,32 +216,63 @@ final class ArmazemLocal extends SQLiteOpenHelper {
         }
     }
 
+    private static final String SELECT_OP =
+            "SELECT seq, dono, tipo, ficha_id, dados, erro, permanente FROM fila ";
+
     synchronized List<Op> fila(String dono) {
         List<Op> lista = new ArrayList<>();
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT seq, dono, tipo, ficha_id, dados, erro, permanente FROM fila "
-                        + "WHERE dono=? ORDER BY seq", new String[]{dono})) {
-            while (c.moveToNext()) {
-                Op o = new Op();
-                o.seq = c.getLong(0);
-                o.dono = c.getString(1);
-                o.tipo = c.getString(2);
-                o.fichaId = c.getString(3);
-                o.erro = c.getString(5);
-                o.permanente = c.getInt(6) == 1;
-                try {
-                    byte[] b = c.getBlob(4);
-                    o.dados = b == null ? new JSONObject()
-                            : new JSONObject(new String(Cofre.decifrar(b), StandardCharsets.UTF_8));
-                } catch (Cofre.FalhaCofre | JSONException e) {
-                    o.dados = new JSONObject();
-                    o.erro = "Conteúdo ilegível";
-                    o.permanente = true;
-                }
-                lista.add(o);
-            }
+                SELECT_OP + "WHERE dono=? ORDER BY seq", new String[]{dono})) {
+            while (c.moveToNext()) lista.add(lerOp(c));
         }
         return lista;
+    }
+
+    /** So os envios de dados (SALVAR) de uma ficha, sem abrir o resto da fila. */
+    synchronized List<Op> salvares(String dono, String fichaId) {
+        List<Op> lista = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                SELECT_OP + "WHERE dono=? AND ficha_id=? AND tipo='SALVAR' ORDER BY seq",
+                new String[]{dono, fichaId})) {
+            while (c.moveToNext()) lista.add(lerOp(c));
+        }
+        return lista;
+    }
+
+    /** A operacao como esta agora no banco, ou null se ja saiu da fila. */
+    synchronized Op op(long seq) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                SELECT_OP + "WHERE seq=?", new String[]{String.valueOf(seq)})) {
+            return c.moveToFirst() ? lerOp(c) : null;
+        }
+    }
+
+    private static Op lerOp(Cursor c) {
+        Op o = new Op();
+        o.seq = c.getLong(0);
+        o.dono = c.getString(1);
+        o.tipo = c.getString(2);
+        o.fichaId = c.getString(3);
+        o.erro = c.getString(5);
+        o.permanente = c.getInt(6) == 1;
+        boolean perdido = false;
+        try {
+            byte[] b = c.getBlob(4);
+            o.dados = b == null ? new JSONObject()
+                    : new JSONObject(new String(Cofre.decifrar(b), StandardCharsets.UTF_8));
+        } catch (Cofre.FalhaCofre e) {
+            o.ilegivel = true;
+            perdido = !e.transitorio;  // falha passageira do Keystore: fica pendente
+        } catch (JSONException e) {
+            o.ilegivel = true;
+            perdido = true;
+        }
+        if (o.ilegivel) o.dados = new JSONObject();
+        if (perdido) {
+            o.erro = "Conteúdo ilegível";
+            o.permanente = true;
+        }
+        return o;
     }
 
     synchronized int contarPendentes(String dono) {
@@ -311,6 +351,20 @@ final class ArmazemLocal extends SQLiteOpenHelper {
         db.delete("meta", "chave IN ('cursor','excl')", null);
         cache.clear();
         carregado = true;
+        proximaLeitura = 0;
+        apagarArquivos("fotos_cache");
+    }
+
+    /**
+     * Prazo offline vencido: apaga a copia local do que ja esta no servidor. Fichas com
+     * alteracao ainda por enviar, a fila e as fotos pendentes sao mantidas.
+     */
+    synchronized void limparFichasSemPendencia() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.delete("fichas", "id NOT IN (SELECT ficha_id FROM fila WHERE ficha_id IS NOT NULL "
+                + "AND tipo<>'CONSULTA')", null);
+        db.delete("meta", "chave IN ('cursor','excl')", null);
+        descarregarMemoria();
         apagarArquivos("fotos_cache");
     }
 
@@ -318,6 +372,7 @@ final class ArmazemLocal extends SQLiteOpenHelper {
     synchronized void descarregarMemoria() {
         cache.clear();
         carregado = false;
+        proximaLeitura = 0;
     }
 
     // -- fotos (arquivos cifrados) ---------------------------------------------
@@ -342,10 +397,14 @@ final class ArmazemLocal extends SQLiteOpenHelper {
     private static final long MAX_CACHE_FOTOS = 150L * 1024 * 1024;
 
     void gravarFoto(String pasta, String id, byte[] jpeg) throws IOException {
-        try (FileOutputStream out = new FileOutputStream(new File(pasta(pasta), seguro(id)))) {
-            out.write(Cofre.cifrar(jpeg));
+        byte[] cifrado;
+        try {
+            cifrado = Cofre.cifrar(jpeg);
         } catch (Cofre.FalhaCofre e) {
             throw new IOException("Não foi possível gravar a foto no aparelho.", e);
+        }
+        try (FileOutputStream out = new FileOutputStream(new File(pasta(pasta), seguro(id)))) {
+            out.write(cifrado);
         }
         if ("fotos_cache".equals(pasta)) limitarCache();
     }
@@ -368,6 +427,19 @@ final class ArmazemLocal extends SQLiteOpenHelper {
 
     /** Foto guardada no aparelho ou null (inexistente ou ilegivel). */
     byte[] lerFoto(String pasta, String id) {
+        try {
+            return lerFotoConferindo(pasta, id);
+        } catch (IOException e) {
+            return null;
+        } catch (Cofre.FalhaCofre e) {
+            // Cache corrompido pode ser baixado de novo; foto pendente nunca e apagada aqui.
+            if (!e.transitorio && "fotos_cache".equals(pasta)) apagarFoto(pasta, id);
+            return null;
+        }
+    }
+
+    /** Como {@link #lerFoto}, mas diz por que falhou. null = a foto nao existe no aparelho. */
+    byte[] lerFotoConferindo(String pasta, String id) throws IOException, Cofre.FalhaCofre {
         File f = new File(pasta(pasta), seguro(id));
         if (!f.exists()) return null;
         try (FileInputStream in = new FileInputStream(f)) {
@@ -379,10 +451,6 @@ final class ArmazemLocal extends SQLiteOpenHelper {
                 off += n;
             }
             return Cofre.decifrar(b);
-        } catch (IOException | Cofre.FalhaCofre e) {
-            //noinspection ResultOfMethodCallIgnored
-            f.delete();
-            return null;
         }
     }
 

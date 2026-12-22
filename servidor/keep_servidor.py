@@ -45,7 +45,7 @@ from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
-VERSAO = "3.4.0"
+VERSAO = "3.5.0"
 DADOS = os.environ.get("KEEP_DADOS", "/var/lib/keeppolicial")
 
 ARQ_CONFIG = "config.json"
@@ -121,8 +121,29 @@ MAX_BYTES_FOTO = 8 * 1024 * 1024
 MAX_BYTES_JSON = 128 * 1024
 COMPORTAMENTOS = ("", "OBEDIENTE", "RESISTENTE_PASSIVO", "RESISTENTE_ATIVO")
 
+# Bloqueio de login: por par usuario+IP (quem erra so trava a si mesmo) e um teto
+# por usuario, somando todos os IPs, contra forca bruta distribuida.
 TENTATIVAS_ANTES_BLOQUEIO = 5
 MINUTOS_BLOQUEIO = 15
+TETO_FALHAS_USUARIO = 30
+MINUTOS_JANELA_USUARIO = 60
+DIAS_IP_CONHECIDO = 90
+MSG_MUITAS_TENTATIVAS = "Muitas tentativas erradas. Aguarde %d minutos." % MINUTOS_BLOQUEIO
+# Contrato com o app: usuario desativado/excluido recebe 401 com este codigo.
+CODIGO_REVOGADO = "acesso_revogado"
+MSG_REVOGADO = "Seu acesso foi revogado pelo administrador."
+# Sessoes vencidas ainda sao guardadas para reconhecer o aparelho de um usuario revogado.
+DIAS_SESSAO_VENCIDA = 90
+DIAS_TOKEN_REVOGADO = 365
+# Acessos agregados por hora. Ao passar do limite (e a cada vez que dobra) entra
+# um registro VOLUME_ANORMAL na auditoria.
+LIMITES_VOLUME = {
+    "SINCRONIZAR": ("itens", 500),
+    "SINCRONIZAR_COMPLETA": ("pedidos", 3),
+    "LISTAR_FICHAS": ("pedidos", 200),
+    "VER_FOTO": ("pedidos", 200),
+}
+MAX_ORIGENS_HORA = 5
 ITERACOES_PBKDF2 = 600_000
 # Protecao extra quando o servidor fica acessivel pela internet: um mesmo IP
 # que erra a senha muitas vezes (em qualquer usuario) fica bloqueado.
@@ -130,6 +151,7 @@ FALHAS_POR_IP = 20
 MINUTOS_JANELA_IP = 15
 
 _trava_login = threading.Lock()
+_trava_acessos = threading.Lock()
 _falhas_ip = {}
 # Hash de mentira: usuario inexistente gasta o mesmo tempo que um existente,
 # para nao revelar por tempo de resposta quais logins existem.
@@ -361,6 +383,51 @@ CREATE TABLE IF NOT EXISTS dispositivos (
     versao_app TEXT NOT NULL,
     ultima_em TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS tentativas (
+    usuario TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    ts REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ips_confiaveis (
+    usuario TEXT NOT NULL,
+    ip TEXT NOT NULL,
+    em REAL NOT NULL,
+    PRIMARY KEY (usuario, ip)
+);
+CREATE TABLE IF NOT EXISTS tokens_revogados (
+    token_hash TEXT PRIMARY KEY,
+    usuario_id INTEGER,
+    em REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usuarios_removidos (
+    usuario TEXT PRIMARY KEY,
+    senha_hash TEXT NOT NULL,
+    removido_em TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS acessos (
+    hora TEXT NOT NULL,
+    usuario TEXT NOT NULL,
+    tipo TEXT NOT NULL,
+    dispositivo TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    pedidos INTEGER NOT NULL,
+    itens INTEGER NOT NULL,
+    primeira_em TEXT NOT NULL,
+    ultima_em TEXT NOT NULL,
+    PRIMARY KEY (hora, usuario, tipo, dispositivo, ip)
+);
+CREATE TABLE IF NOT EXISTS versoes_ficha (
+    id INTEGER PRIMARY KEY,
+    ficha_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    editado_por TEXT,
+    versao_de_por TEXT,
+    versao_de_em TEXT,
+    conflito INTEGER NOT NULL DEFAULT 0,
+    dados TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_versoes ON versoes_ficha(ficha_id, id);
+CREATE INDEX IF NOT EXISTS ix_tentativas ON tentativas(usuario, ip, ts);
 CREATE INDEX IF NOT EXISTS ix_passagens ON passagens(suspeito_id);
 CREATE INDEX IF NOT EXISTS ix_veiculos ON veiculos(suspeito_id);
 CREATE INDEX IF NOT EXISTS ix_fotos ON fotos(suspeito_id);
@@ -411,6 +478,16 @@ def migrar(db):
     BEGIN SELECT RAISE(ABORT, 'registro de auditoria e imutavel'); END;
     CREATE TRIGGER IF NOT EXISTS auditoria_sem_apagar BEFORE DELETE ON auditoria
     BEGIN SELECT RAISE(ABORT, 'registro de auditoria e imutavel'); END;
+    CREATE TRIGGER IF NOT EXISTS versoes_sem_alterar BEFORE UPDATE ON versoes_ficha
+    BEGIN SELECT RAISE(ABORT, 'versao anterior e imutavel'); END;
+    CREATE TRIGGER IF NOT EXISTS versoes_sem_apagar BEFORE DELETE ON versoes_ficha
+    BEGIN SELECT RAISE(ABORT, 'versao anterior e imutavel'); END;
+    CREATE TRIGGER IF NOT EXISTS acessos_so_crescem BEFORE UPDATE ON acessos
+    WHEN NEW.pedidos < OLD.pedidos OR NEW.itens < OLD.itens OR NEW.usuario <> OLD.usuario
+         OR NEW.hora <> OLD.hora OR NEW.tipo <> OLD.tipo
+    BEGIN SELECT RAISE(ABORT, 'contagem de acessos nao pode diminuir'); END;
+    CREATE TRIGGER IF NOT EXISTS acessos_sem_apagar BEFORE DELETE ON acessos
+    BEGIN SELECT RAISE(ABORT, 'registro de acessos e imutavel'); END;
     """)
 
 
@@ -440,11 +517,120 @@ def auditar(db, usuario, ip, acao, alvo="", ficha_id=None):
     )
 
 
+def registrar_acesso(db, usuario, ip, tipo, itens=1):
+    """Soma um acesso (sincronizacao, listagem, foto) na linha da hora.
+
+    A auditoria imutavel recebe so o primeiro acesso da hora de cada origem e os
+    saltos de volume; os totais ficam em "acessos", que so pode crescer."""
+    medida, limite = LIMITES_VOLUME[tipo]
+    disp = getattr(_contexto, "dispositivo", "") or ""
+    agora = agora_iso()
+    hora = agora[:13]
+    with _trava_acessos:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        total = db.execute("SELECT COALESCE(SUM(pedidos),0) AS pedidos, "
+                           "COALESCE(SUM(itens),0) AS itens, COUNT(*) AS origens FROM acessos "
+                           "WHERE hora=? AND usuario=? AND tipo=?",
+                           (hora, usuario, tipo)).fetchone()
+        busca = ("SELECT 1 FROM acessos WHERE hora=? AND usuario=? AND tipo=? AND "
+                 "dispositivo=? AND ip=?")
+        chave = (hora, usuario, tipo, disp, ip)
+        existe = db.execute(busca, chave).fetchone()
+        # O nome do aparelho vem do cliente: sem este teto ele inundaria o registro.
+        if not existe and total["origens"] >= MAX_ORIGENS_HORA:
+            chave = (hora, usuario, tipo, "(várias origens)", "")
+            existe = db.execute(busca, chave).fetchone()
+        if existe:
+            db.execute("UPDATE acessos SET pedidos=pedidos+1, itens=itens+?, ultima_em=? "
+                       "WHERE hora=? AND usuario=? AND tipo=? AND dispositivo=? AND ip=?",
+                       (itens, agora) + chave)
+        else:
+            db.execute("INSERT INTO acessos (hora, usuario, tipo, dispositivo, ip, pedidos, itens, "
+                       "primeira_em, ultima_em) VALUES (?,?,?,?,?,1,?,?,?)",
+                       chave + (itens, agora, agora))
+            auditar(db, usuario, ip, tipo, "%d item(ns) no 1º acesso da hora; totais em "
+                                           "Volume de acessos" % itens)
+        antes = total[medida]
+        depois = antes + (itens if medida == "itens" else 1)
+        marco, cruzado = limite, 0
+        while marco <= depois:
+            if marco > antes:
+                cruzado = marco
+            marco *= 2
+        if cruzado:
+            auditar(db, usuario, ip, "VOLUME_ANORMAL", "%s: %d %s desde as %sh (limite %d)" % (
+                tipo, depois, "fichas" if medida == "itens" else "pedidos", hora[11:], limite))
+        db.commit()
+
+
 class Erro(Exception):
-    def __init__(self, status, mensagem):
+    def __init__(self, status, mensagem, codigo=None):
         super().__init__(mensagem)
         self.status = status
         self.mensagem = mensagem
+        self.codigo = codigo
+
+
+def _chave_ip(ip):
+    """IPv6: o cliente controla o /64 inteiro, entao o limite vale para o bloco."""
+    try:
+        end = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if end.version == 6:
+        if end.ipv4_mapped:
+            return str(end.ipv4_mapped)
+        return str(ipaddress.ip_network(ip.split("%")[0] + "/64", strict=False))
+    return ip
+
+
+def _limite_atingido(db, usuario, ip):
+    """Diz se este par usuario+IP (ou o usuario, no teto global) deve esperar."""
+    agora = time.time()
+    par = db.execute("SELECT COUNT(*) FROM tentativas WHERE usuario=? AND ip=? AND ts>?",
+                     (usuario, ip, agora - MINUTOS_BLOQUEIO * 60)).fetchone()[0]
+    if par >= TENTATIVAS_ANTES_BLOQUEIO:
+        return True
+    if ip == "painel-local":  # quem esta no proprio computador nao e travado de fora
+        return False
+    total = db.execute("SELECT COUNT(*) FROM tentativas WHERE usuario=? AND ts>?",
+                       (usuario, agora - MINUTOS_JANELA_USUARIO * 60)).fetchone()[0]
+    if total < TETO_FALHAS_USUARIO:
+        return False
+    # Teto estourado: so passa quem ja entrou com este usuario a partir deste IP.
+    return not db.execute("SELECT 1 FROM ips_confiaveis WHERE usuario=? AND ip=? AND em>?",
+                          (usuario, ip, agora - DIAS_IP_CONHECIDO * 86400)).fetchone()
+
+
+def usuario_com_bloqueio(db, usuario):
+    agora = time.time()
+    if db.execute("SELECT 1 FROM tentativas WHERE usuario=? AND ts>? GROUP BY ip HAVING "
+                  "COUNT(*)>=?", (usuario, agora - MINUTOS_BLOQUEIO * 60,
+                                  TENTATIVAS_ANTES_BLOQUEIO)).fetchone():
+        return True
+    return db.execute("SELECT COUNT(*) FROM tentativas WHERE usuario=? AND ts>?",
+                      (usuario, agora - MINUTOS_JANELA_USUARIO * 60)
+                      ).fetchone()[0] >= TETO_FALHAS_USUARIO
+
+
+def encerrar_sessoes(db, uid, removido=False):
+    """Encerra as sessoes guardando o hash dos tokens, para que o aparelho de um
+    usuario desativado/excluido seja reconhecido depois."""
+    db.execute("INSERT OR REPLACE INTO tokens_revogados (token_hash, usuario_id, em) "
+               "SELECT token_hash, usuario_id, ? FROM sessoes WHERE usuario_id=?",
+               (time.time(), uid))
+    db.execute("DELETE FROM sessoes WHERE usuario_id=?", (uid,))
+    if removido:  # o SQLite pode reaproveitar o id num cadastro futuro
+        db.execute("UPDATE tokens_revogados SET usuario_id=NULL WHERE usuario_id=?", (uid,))
+
+
+def token_revogado(db, token_hash):
+    linha = db.execute(
+        "SELECT u.ativo FROM (SELECT usuario_id FROM sessoes WHERE token_hash=? UNION ALL "
+        "SELECT usuario_id FROM tokens_revogados WHERE token_hash=?) t "
+        "LEFT JOIN usuarios u ON u.id = t.usuario_id LIMIT 1", (token_hash, token_hash)).fetchone()
+    return linha is not None and not linha["ativo"]
 
 
 def _ip_bloqueado(ip):
@@ -652,34 +838,36 @@ def _hash_falso():
 
 
 def conferir_credenciais(db, usuario, senha, ip, acao_falha="LOGIN_FALHOU"):
-    """Confere usuario/senha com bloqueio por usuario e por IP. Devolve a linha do usuario.
+    """Confere usuario/senha com bloqueio por usuario+IP, teto por usuario e por IP.
 
-    A tentativa e contada ANTES de verificar a senha: assim tentativas em
-    paralelo nao furam o limite. A verificacao (PBKDF2, lenta) e a espera apos
-    erro ficam FORA da trava global, para um atacante nao travar o login dos
-    demais policiais."""
+    Login inexistente e existente recebem exatamente o mesmo tratamento. A
+    tentativa e contada ANTES de verificar a senha: assim tentativas em paralelo
+    nao furam o limite. A verificacao (PBKDF2, lenta) e a espera apos erro ficam
+    FORA da trava global, para um atacante nao travar o login dos demais."""
+    usuario = usuario[:64]
+    chave = _chave_ip(ip)
     with _trava_login:
-        if _ip_bloqueado(ip):
+        if _ip_bloqueado(chave):
             raise Erro(429, "Muitas tentativas erradas a partir desta conexão. "
                             "Aguarde %d minutos." % MINUTOS_JANELA_IP)
-        linha = db.execute("SELECT * FROM usuarios WHERE usuario = ?", (usuario,)).fetchone()
-        if linha and linha["bloqueado_ate"] > time.time():
-            minutos = int((linha["bloqueado_ate"] - time.time()) / 60) + 1
-            raise Erro(429, "Usuário bloqueado por excesso de tentativas. "
-                            "Tente em %d min." % minutos)
-        marca = time.time()
-        _falhas_ip.setdefault(ip, []).append(marca)
-        if linha:
-            falhas = linha["falhas"] + 1
-            bloqueio = 0
-            if falhas >= TENTATIVAS_ANTES_BLOQUEIO:
-                bloqueio = time.time() + MINUTOS_BLOQUEIO * 60
-                falhas = 0
-            db.execute("UPDATE usuarios SET falhas=?, bloqueado_ate=? WHERE id=?",
-                       (falhas, bloqueio, linha["id"]))
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM tentativas WHERE ts < ?",
+                   (time.time() - MINUTOS_JANELA_USUARIO * 60,))
+        if _limite_atingido(db, usuario, chave):
             db.commit()
-    if linha and linha["ativo"]:
-        correta = conferir_senha(senha, linha["senha_hash"])
+            raise Erro(429, MSG_MUITAS_TENTATIVAS)
+        marca = time.time()
+        _falhas_ip.setdefault(chave, []).append(marca)
+        db.execute("INSERT INTO tentativas (usuario, ip, ts) VALUES (?,?,?)",
+                   (usuario, chave, marca))
+        db.commit()
+        linha = db.execute("SELECT * FROM usuarios WHERE usuario = ?", (usuario,)).fetchone()
+        removido = None if linha else db.execute(
+            "SELECT * FROM usuarios_removidos WHERE usuario = ?", (usuario,)).fetchone()
+    conta = linha or removido
+    if conta:
+        correta = conferir_senha(senha, conta["senha_hash"])
     else:
         conferir_senha(senha, _hash_falso())
         correta = False
@@ -691,10 +879,19 @@ def conferir_credenciais(db, usuario, senha, ip, acao_falha="LOGIN_FALHOU"):
         raise Erro(401, "Usuário ou senha incorretos.")
     with _trava_login:
         try:
-            _falhas_ip.get(ip, []).remove(marca)
+            _falhas_ip.get(chave, []).remove(marca)
         except ValueError:
             pass
-        db.execute("UPDATE usuarios SET falhas=0, bloqueado_ate=0 WHERE id=?", (linha["id"],))
+        db.execute("DELETE FROM tentativas WHERE usuario=? AND ip=?", (usuario, chave))
+        # So depois da senha correta se revela que o acesso foi revogado.
+        if removido or not linha["ativo"]:
+            auditar(db, usuario, ip, "LOGIN_REVOGADO")
+            db.commit()
+            raise Erro(401, MSG_REVOGADO, CODIGO_REVOGADO)
+        if not _eh_local(ip) and ip != "painel-local":
+            db.execute("INSERT OR REPLACE INTO ips_confiaveis (usuario, ip, em) VALUES (?,?,?)",
+                       (usuario, chave, time.time()))
+        db.commit()
     return linha
 
 
@@ -719,6 +916,12 @@ def _admins_ativos(db, exceto_id=None):
                       (exceto_id or -1,)).fetchone()[0]
 
 
+def _esquecer_login(db, login):
+    """Login (re)utilizado: nao herda nada de quem o usava antes."""
+    for tabela in ("usuarios_removidos", "ips_confiaveis", "tentativas"):
+        db.execute("DELETE FROM %s WHERE usuario=?" % tabela, (login,))
+
+
 def op_criar_usuario(db, login, nome, papel, senha, autor, ip="local"):
     login = validar_login(login)
     validar_senha(senha)
@@ -729,6 +932,7 @@ def op_criar_usuario(db, login, nome, papel, senha, autor, ip="local"):
     nome = (nome or "").strip()[:80] or login
     db.execute("INSERT INTO usuarios (usuario, nome, senha_hash, papel, criado_em) "
                "VALUES (?,?,?,?,?)", (login, nome, hash_senha(senha), papel, agora_iso()))
+    _esquecer_login(db, login)
     auditar(db, autor, ip, "CRIAR_USUARIO", "%s (%s)" % (login, papel))
     db.commit()
     return login
@@ -751,6 +955,7 @@ def op_editar_usuario(db, uid, login, nome, papel, senha, autor, ip="local"):
     db.execute("UPDATE usuarios SET usuario=?, nome=?, papel=? WHERE id=?",
                (login, nome, papel, uid))
     if login != u["usuario"]:
+        _esquecer_login(db, login)
         auditar(db, autor, ip, "RENOMEAR_USUARIO", "%s -> %s" % (u["usuario"], login))
     if papel != u["papel"]:
         auditar(db, autor, ip, "ALTERAR_PAPEL", "%s: %s" % (login, papel))
@@ -758,7 +963,8 @@ def op_editar_usuario(db, uid, login, nome, papel, senha, autor, ip="local"):
         validar_senha(senha)
         db.execute("UPDATE usuarios SET senha_hash=?, falhas=0, bloqueado_ate=0 WHERE id=?",
                    (hash_senha(senha), uid))
-        db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (uid,))
+        encerrar_sessoes(db, uid)  # as do painel caem em HandlerPainel._sessao
+        db.execute("DELETE FROM tentativas WHERE usuario=?", (login,))
         auditar(db, autor, ip, "TROCAR_SENHA", login)
     db.commit()
     return login
@@ -773,7 +979,8 @@ def op_definir_ativo(db, uid, ativo, autor, ip="local"):
     db.execute("UPDATE usuarios SET ativo=?, falhas=0, bloqueado_ate=0 WHERE id=?",
                (1 if ativo else 0, uid))
     if not ativo:
-        db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (uid,))
+        encerrar_sessoes(db, uid)
+    db.execute("DELETE FROM tentativas WHERE usuario=?", (u["usuario"],))
     auditar(db, autor, ip, "ATIVAR_USUARIO" if ativo else "DESATIVAR_USUARIO", u["usuario"])
     db.commit()
     return u["usuario"]
@@ -785,7 +992,11 @@ def op_remover_usuario(db, uid, autor, ip="local"):
         raise ValueError("Usuário não encontrado.")
     if u["papel"] == "admin" and not _admins_ativos(db, uid):
         raise ValueError("É preciso manter ao menos um administrador ativo.")
-    db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (uid,))
+    encerrar_sessoes(db, uid, removido=True)
+    db.execute("INSERT OR REPLACE INTO usuarios_removidos (usuario, senha_hash, removido_em) "
+               "VALUES (?,?,?)", (u["usuario"], u["senha_hash"], agora_iso()))
+    db.execute("DELETE FROM ips_confiaveis WHERE usuario = ?", (u["usuario"],))
+    db.execute("DELETE FROM tentativas WHERE usuario = ?", (u["usuario"],))
     db.execute("DELETE FROM usuarios WHERE id = ?", (uid,))
     auditar(db, autor, ip, "REMOVER_USUARIO", u["usuario"])
     db.commit()
@@ -836,6 +1047,25 @@ def _dir_atualizacao(*partes):
     return caminho(DIR_ATUALIZACAO, *partes)
 
 
+def _assinatura_guardada():
+    """O script root confere a assinatura de novo: precisa destes dois arquivos."""
+    return all(os.path.exists(_dir_atualizacao(n)) for n in (ASSET_SOMAS, ASSET_ASSINATURA))
+
+
+def _gravar_atualizacao(nome, dados):
+    tmp = _dir_atualizacao(nome + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(dados)
+    os.replace(tmp, _dir_atualizacao(nome))
+
+
+def atualizador_antigo():
+    """Instalacao feita antes de o script root conferir a assinatura."""
+    pasta = os.path.dirname(os.path.abspath(__file__))
+    return (os.path.exists(os.path.join(pasta, "atualizar-servidor.sh"))
+            and not os.path.exists(os.path.join(pasta, "chave-publica-release.pem")))
+
+
 def estado_atualizacao():
     try:
         with open(_dir_atualizacao(ARQ_ESTADO_ATUALIZACAO), encoding="utf-8") as f:
@@ -846,10 +1076,11 @@ def estado_atualizacao():
     if est.get("baixada") and versao_tupla(est.get("baixada")) <= versao_tupla(VERSAO):
         est.pop("baixada", None)
         est.pop("sha256", None)
-        try:
-            os.remove(_dir_atualizacao(ASSET_SERVIDOR))
-        except FileNotFoundError:
-            pass
+        for nome in (ASSET_SERVIDOR, ASSET_SOMAS, ASSET_ASSINATURA):
+            try:
+                os.remove(_dir_atualizacao(nome))
+            except FileNotFoundError:
+                pass
     try:
         with open(_dir_atualizacao(ARQ_RESULTADO_INSTALACAO), encoding="utf-8") as f:
             est["resultado_instalacao"] = json.load(f)
@@ -922,13 +1153,15 @@ def verificar_atualizacao(forcar=False):
             assets = {a.get("name"): a.get("browser_download_url")
                       for a in rel.get("assets") or [] if isinstance(a, dict)}
             if versao_tupla(tag) > versao_tupla(VERSAO) and assets.get(ASSET_SERVIDOR) \
-                    and versao_tupla(est.get("baixada")) < versao_tupla(tag):
+                    and (versao_tupla(est.get("baixada")) < versao_tupla(tag)
+                         or not _assinatura_guardada()):
                 dados = _baixar(assets[ASSET_SERVIDOR], MAX_BYTES_ATUALIZACAO)
                 sha = hashlib.sha256(dados).hexdigest()
                 if not assets.get(ASSET_SOMAS) or not assets.get(ASSET_ASSINATURA):
                     raise ValueError("a release não tem SHA256SUMS assinado: atualização recusada")
                 somas_bin = _baixar(assets[ASSET_SOMAS], 64 * 1024)
-                conferir_assinatura(somas_bin, _baixar(assets[ASSET_ASSINATURA], 4096))
+                assinatura = _baixar(assets[ASSET_ASSINATURA], 4096)
+                conferir_assinatura(somas_bin, assinatura)
                 somas = somas_bin.decode("utf-8", "replace")
                 esperado = re.search(r"^([0-9a-fA-F]{64})\s+\*?%s\s*$"
                                      % re.escape(ASSET_SERVIDOR), somas, re.M)
@@ -942,10 +1175,9 @@ def verificar_atualizacao(forcar=False):
                     raise ValueError("o arquivo baixado não parece ser o servidor Keep Policial")
                 if versao_tupla(nova) > versao_tupla(VERSAO):
                     os.makedirs(_dir_atualizacao(), exist_ok=True)
-                    tmp = _dir_atualizacao(ASSET_SERVIDOR + ".tmp")
-                    with open(tmp, "wb") as f:
-                        f.write(dados)
-                    os.replace(tmp, _dir_atualizacao(ASSET_SERVIDOR))
+                    _gravar_atualizacao(ASSET_SOMAS, somas_bin)
+                    _gravar_atualizacao(ASSET_ASSINATURA, assinatura)
+                    _gravar_atualizacao(ASSET_SERVIDOR, dados)
                     est.update(baixada=nova, sha256=sha, baixada_em=agora_iso())
                     print("Atualização %s do servidor baixada. Aguardando o administrador "
                           "autorizar a instalação (painel > Atualizações)." % nova)
@@ -966,13 +1198,17 @@ def op_pedir_instalacao(db, autor, ip="local"):
         if hashlib.sha256(f.read()).hexdigest() != est.get("sha256"):
             raise ValueError("O arquivo baixado foi alterado. Clique em 'Verificar agora' "
                              "para baixar de novo.")
+    if not _assinatura_guardada():
+        raise ValueError("Falta a assinatura do arquivo baixado. Clique em 'Verificar agora' "
+                         "para baixar de novo.")
     try:
         os.remove(_dir_atualizacao(ARQ_RESULTADO_INSTALACAO))
     except FileNotFoundError:
         pass
-    with open(_dir_atualizacao(ARQ_PEDIDO_INSTALACAO), "w", encoding="utf-8") as f:
-        json.dump({"versao": est["baixada"], "sha256": est["sha256"], "autor": autor,
-                   "em": agora_iso()}, f)
+    # Gravado de uma vez: o script root nunca le um pedido pela metade.
+    _gravar_atualizacao(ARQ_PEDIDO_INSTALACAO, json.dumps(
+        {"versao": est["baixada"], "sha256": est["sha256"], "autor": autor,
+         "em": agora_iso()}).encode("utf-8"))
     auditar(db, autor, ip, "PEDIR_ATUALIZACAO_SERVIDOR", "%s -> %s" % (VERSAO, est["baixada"]))
     db.commit()
     return est["baixada"]
@@ -1088,7 +1324,10 @@ class Handler(BaseHTTPRequestHandler):
         except Erro as e:
             self._descartar_corpo()
             self.close_connection = True
-            self._json(e.status, {"erro": e.mensagem})
+            resposta = {"erro": e.mensagem}
+            if e.codigo:
+                resposta["codigo"] = e.codigo
+            self._json(e.status, resposta)
         except Exception:
             detalhe = traceback.format_exc()
             sys.stderr.write(limpar_texto(detalhe) + "\n")
@@ -1138,12 +1377,15 @@ class Handler(BaseHTTPRequestHandler):
         cab = self.headers.get("Authorization", "")
         if not cab.startswith("Bearer "):
             raise Erro(401, "Faça login.")
+        marca = hash_token(cab[7:].strip())
         linha = db.execute(
             "SELECT u.* FROM sessoes s JOIN usuarios u ON u.id = s.usuario_id "
             "WHERE s.token_hash = ? AND s.expira > ? AND u.ativo = 1",
-            (hash_token(cab[7:].strip()), time.time()),
+            (marca, time.time()),
         ).fetchone()
         if not linha:
+            if token_revogado(db, marca):
+                raise Erro(401, MSG_REVOGADO, CODIGO_REVOGADO)
             raise Erro(401, "Sessão expirada. Faça login novamente.")
         self._usuario_atual = linha["usuario"]
         versao = self.headers.get("X-Keep-Versao", "").strip()
@@ -1176,9 +1418,21 @@ class Handler(BaseHTTPRequestHandler):
         cfg = carregar_config()
         token = secrets.token_urlsafe(32)
         expira = time.time() + float(cfg["horas_sessao"]) * 3600
-        db.execute("DELETE FROM sessoes WHERE expira < ?", (time.time(),))
-        db.execute("INSERT INTO sessoes VALUES (?,?,?,?)",
-                   (hash_token(token), linha["id"], expira, self.ip))
+        db.execute("DELETE FROM sessoes WHERE expira < ?",
+                   (time.time() - DIAS_SESSAO_VENCIDA * 86400,))
+        db.execute("DELETE FROM tokens_revogados WHERE em < ?",
+                   (time.time() - DIAS_TOKEN_REVOGADO * 86400,))
+        # Condicional: a conta pode ter mudado enquanto a senha era verificada.
+        criada = db.execute(
+            "INSERT INTO sessoes (token_hash, usuario_id, expira, ip) SELECT ?,?,?,? WHERE "
+            "EXISTS (SELECT 1 FROM usuarios WHERE id=? AND senha_hash=? AND ativo=1)",
+            (hash_token(token), linha["id"], expira, self.ip, linha["id"], linha["senha_hash"]))
+        if not criada.rowcount:
+            db.rollback()
+            atual = db.execute("SELECT ativo FROM usuarios WHERE id=?", (linha["id"],)).fetchone()
+            if not atual or not atual["ativo"]:
+                raise Erro(401, MSG_REVOGADO, CODIGO_REVOGADO)
+            raise Erro(401, "Usuário ou senha incorretos.")
         db.execute("UPDATE usuarios SET termo_aceito_em=? WHERE id=?", (agora_iso(), linha["id"]))
         auditar(db, usuario, self.ip, "ACEITE_TERMO_SIGILO")
         auditar(db, usuario, self.ip, "LOGIN")
@@ -1269,6 +1523,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             recuo = datetime.now().timestamp() - 5
             cursor = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(recuo)) + "|"
+        if fichas:
+            registrar_acesso(db, u["usuario"], self.ip, "SINCRONIZAR", len(fichas))
+        if fichas and not ts:
+            registrar_acesso(db, u["usuario"], self.ip, "SINCRONIZAR_COMPLETA", len(fichas))
         self._json(200, {"fichas": fichas, "excluidas": [r["ficha_id"] for r in excluidas],
                          "cursor": cursor, "excl": novo_excl, "mais": mais or mais_exclusoes,
                          "agora": agora_iso()})
@@ -1303,10 +1561,16 @@ class Handler(BaseHTTPRequestHandler):
             "a.alvo, a.ip, a.dispositivo FROM auditoria a LEFT JOIN usuarios u "
             "ON u.usuario = a.usuario WHERE a.ficha_id = ? ORDER BY a.id DESC LIMIT ?",
             (sid, LIMITE_HISTORICO))]
+        if u["papel"] != "admin":  # origem das consultas dos colegas: so o administrador
+            for item in itens:
+                if item["usuario"] != u["usuario"]:
+                    item["ip"] = item["dispositivo"] = ""
         self._json(200, {"historico": itens})
 
     def r_listar(self, db, u, q):
-        self._json(200, {"suspeitos": Handler._buscar_fichas(db, (q.get("q") or [""])[0])})
+        fichas = Handler._buscar_fichas(db, (q.get("q") or [""])[0])
+        registrar_acesso(db, u["usuario"], self.ip, "LISTAR_FICHAS", len(fichas))
+        self._json(200, {"suspeitos": fichas})
 
     @staticmethod
     def _buscar_fichas(db, texto):
@@ -1519,10 +1783,13 @@ class Handler(BaseHTTPRequestHandler):
     def _aplicar_edicao(db, sid, dados, autor, ip):
         """Grava a edicao de uma ficha (app ou painel) e registra o que mudou na auditoria."""
         ficha, lista = Handler._validar_ficha(dados)
+        # Trava de escrita antes de ler: duas edicoes simultaneas nao perdem versao.
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         antigo = Handler._ficha_completa(db, sid)
         # Edicao feita offline sobre uma versao que mudou no servidor: vale a mais
         # recente (a ultima a chegar), mas o conflito e registrado e nada se perde,
-        # pois o registro de auditoria guarda os valores anteriores.
+        # pois a versao anterior completa fica em versoes_ficha.
         base = str(dados.get("base_atualizado_em") or "")
         conflito = bool(base) and base != antigo["atualizado_em"]
         db.execute(
@@ -1537,12 +1804,18 @@ class Handler(BaseHTTPRequestHandler):
              ficha.get("cnh_validade"), ficha.get("status"), ficha.get("nascimento"),
              autor, agora_iso(), sid))
         Handler._gravar_passagens(db, sid, lista, ficha)
+        versao = db.execute(
+            "INSERT INTO versoes_ficha (ficha_id, ts, editado_por, versao_de_por, versao_de_em, "
+            "conflito, dados) VALUES (?,?,?,?,?,?,?)",
+            (sid, agora_iso(), autor, antigo["atualizado_por"], antigo["atualizado_em"],
+             1 if conflito else 0, json.dumps(antigo, ensure_ascii=False))).lastrowid
         detalhe = Handler._diferencas(antigo, ficha, lista[0], lista[1])
         if conflito:
             detalhe += (" | CONFLITO: a edição partiu de uma versão anterior; havia alteração de "
                         "%s em %s" % (antigo["atualizado_por"], antigo["atualizado_em"]))
         auditar(db, autor, ip, "EDITAR_FICHA_CONFLITO" if conflito else "EDITAR_FICHA",
-                ("%s (%s) | %s" % (sid, ficha["nome"], detalhe))[:1200])
+                ("%s (%s) | %s" % (sid, ficha["nome"], detalhe))[:1150]
+                + " | versão anterior nº %d" % versao)
         db.commit()
         resposta = Handler._ficha_completa(db, sid)
         resposta["conflito"] = conflito
@@ -1569,17 +1842,39 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True})
 
     def r_enviar_foto(self, db, u, q, sid):
+        # X-Foto-Id (opcional): o app repete o envio apos falha de rede sem duplicar.
+        pedido = self.headers.get("X-Foto-Id")
+        if pedido is not None:
+            pedido = pedido.strip()
+            if not re.fullmatch(r"[0-9a-f]{32}", pedido):
+                raise Erro(400, "X-Foto-Id inválido (32 caracteres hexadecimais).")
+        if not db.execute("SELECT 1 FROM suspeitos WHERE id = ?", (sid,)).fetchone():
+            raise Erro(404, "Ficha não encontrada.")
+        conteudo = self._ler_corpo(MAX_BYTES_FOTO)
+        if not db.in_transaction:  # conferir e gravar sem outro envio no meio
+            db.execute("BEGIN IMMEDIATE")
+        if pedido:
+            ja = db.execute("SELECT suspeito_id FROM fotos WHERE id = ?", (pedido,)).fetchone()
+            if ja and ja["suspeito_id"] != sid:
+                raise Erro(409, "Identificador já utilizado.")
+            # Foto ja recebida e depois excluida: o reenvio atrasado nao a ressuscita.
+            if ja or db.execute("SELECT 1 FROM auditoria WHERE ficha_id=? AND "
+                                "acao='EXCLUIR_FOTO' AND alvo=?",
+                                (sid, "%s / %s" % (sid, pedido))).fetchone():
+                db.rollback()
+                return self._json(200, {"id": pedido})
         if not db.execute("SELECT 1 FROM suspeitos WHERE id = ?", (sid,)).fetchone():
             raise Erro(404, "Ficha não encontrada.")
         qtd = db.execute("SELECT COUNT(*) FROM fotos WHERE suspeito_id = ?", (sid,)).fetchone()[0]
         if qtd >= MAX_FOTOS:
             raise Erro(400, "Limite de %d fotos por ficha atingido." % MAX_FOTOS)
-        conteudo = self._ler_corpo(MAX_BYTES_FOTO)
         if not conteudo.startswith(b"\xff\xd8\xff"):
             raise Erro(400, "A foto deve estar no formato JPEG.")
-        fid = uuid.uuid4().hex
-        with open(caminho(DIR_FOTOS, fid + ".jpg"), "wb") as f:
+        fid = pedido or uuid.uuid4().hex
+        arquivo = caminho(DIR_FOTOS, fid + ".jpg")
+        with open(arquivo + ".tmp", "wb") as f:
             f.write(conteudo)
+        os.replace(arquivo + ".tmp", arquivo)
         ordem = db.execute("SELECT COALESCE(MAX(ordem), -1) + 1 FROM fotos WHERE suspeito_id=?",
                            (sid,)).fetchone()[0]
         db.execute("INSERT INTO fotos VALUES (?,?,?,?,?,?)",
@@ -1598,6 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
                 conteudo = f.read()
         except FileNotFoundError:
             raise Erro(404, "Arquivo da foto não encontrado.")
+        registrar_acesso(db, u["usuario"], self.ip, "VER_FOTO")
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(conteudo)))
@@ -1947,7 +2243,8 @@ class HandlerPainel(BaseHTTPRequestHandler):
             s["expira"] = time.time() + MINUTOS_SESSAO_PAINEL * 60
         u = db.execute("SELECT * FROM usuarios WHERE id=? AND ativo=1 AND papel='admin'",
                        (s["uid"],)).fetchone()
-        if not u:
+        # Senha trocada (painel ou terminal) derruba as sessoes abertas com a antiga.
+        if not u or u["senha_hash"] != s["senha_hash"]:
             with _trava_painel:
                 _sessoes_painel.pop(sid, None)
             return None
@@ -2014,6 +2311,9 @@ class HandlerPainel(BaseHTTPRequestHandler):
         achou_foto = re.fullmatch(r"/fichas/foto/([0-9a-f]{32})", rota)
         if metodo == "GET" and rota == "/fichas":
             return self._g_fichas(db, s, q)
+        achou_versao = re.fullmatch(r"/fichas/([0-9a-f]{32})/versoes(?:/(\d{1,12}))?", rota)
+        if metodo == "GET" and achou_versao:  # vale tambem para ficha ja excluida
+            return self._g_versoes(db, s, achou_versao.group(1), achou_versao.group(2))
         if metodo == "GET" and achou_foto:
             return self._g_foto(db, achou_foto.group(1))
         if achou_ficha:
@@ -2123,6 +2423,9 @@ class HandlerPainel(BaseHTTPRequestHandler):
                         raise ValueError("As senhas digitadas não conferem.")
                     login = op_editar_usuario(db, uid, f.get("login"), f.get("nome"),
                                               f.get("papel"), f.get("senha"), autor, "painel")
+                    if uid == s["uid"]:  # quem trocou a propria senha continua nesta aba
+                        s["senha_hash"] = db.execute("SELECT senha_hash FROM usuarios WHERE id=?",
+                                                     (uid,)).fetchone()[0]
                     self._avisar(s, "ok", "Dados de '%s' salvos%s." % (
                         login, " e senha alterada (sessões abertas foram encerradas)"
                         if f.get("senha") else ""))
@@ -2168,13 +2471,13 @@ class HandlerPainel(BaseHTTPRequestHandler):
                      "<p><button class='botao'>Entrar</button></p></form></div>" % msg)
         self._enviar(200, self._pagina("Entrar", corpo))
 
-    def _abrir_sessao(self, uid):
+    def _abrir_sessao(self, uid, senha_hash):
         sid = secrets.token_urlsafe(32)
         with _trava_painel:
             agora = time.time()
             for k in [k for k, v in _sessoes_painel.items() if v["expira"] < agora]:
                 del _sessoes_painel[k]
-            _sessoes_painel[sid] = {"uid": uid, "csrf": secrets.token_urlsafe(24),
+            _sessoes_painel[sid] = {"uid": uid, "senha_hash": senha_hash, "csrf": secrets.token_urlsafe(24),
                                     "expira": agora + MINUTOS_SESSAO_PAINEL * 60}
         self._redirecionar("/", [("Set-Cookie",
                                   "kp_painel=%s; HttpOnly; SameSite=Strict; Path=/" % sid)])
@@ -2191,7 +2494,7 @@ class HandlerPainel(BaseHTTPRequestHandler):
             return self._g_entrada(db, "Somente administradores (comandante) acessam o painel.")
         auditar(db, usuario, "painel-local", "LOGIN_PAINEL")
         db.commit()
-        self._abrir_sessao(u["id"])
+        self._abrir_sessao(u["id"], u["senha_hash"])
 
     def _p_primeiro_admin(self, db):
         if _admins_ativos(db):
@@ -2204,8 +2507,8 @@ class HandlerPainel(BaseHTTPRequestHandler):
                                      f.get("senha"), "painel-local", "painel")
         except ValueError as e:
             return self._g_entrada(db, str(e))
-        u = db.execute("SELECT id FROM usuarios WHERE usuario=?", (login,)).fetchone()
-        self._abrir_sessao(u["id"])
+        u = db.execute("SELECT id, senha_hash FROM usuarios WHERE usuario=?", (login,)).fetchone()
+        self._abrir_sessao(u["id"], u["senha_hash"])
 
     # -- paginas -----------------------------------------------------------
 
@@ -2230,25 +2533,25 @@ class HandlerPainel(BaseHTTPRequestHandler):
                      _e(publico) if publico else "<span class='dica'>não configurado - "
                      "veja Configurações</span>", lista_end, porta))
         linhas = []
-        agora = time.time()
-        for u in db.execute("SELECT * FROM usuarios ORDER BY papel, usuario"):
+        for u in db.execute("SELECT * FROM usuarios ORDER BY papel, usuario").fetchall():
+            bloqueado = usuario_com_bloqueio(db, u["usuario"])
             if not u["ativo"]:
                 situacao = "<span class='etq inativo'>Desativado</span>"
-            elif u["bloqueado_ate"] > agora:
-                situacao = "<span class='etq bloq'>Bloqueado até %s</span>" % datetime.fromtimestamp(
-                    u["bloqueado_ate"]).strftime("%H:%M")
+            elif bloqueado:
+                situacao = "<span class='etq bloq'>Tentativas bloqueadas</span>"
             else:
                 situacao = "<span class='etq ativo'>Ativo</span>"
             papel = ("<span class='etq admin'>Administrador</span>" if u["papel"] == "admin"
                      else "Policial")
             csrf = "<input type='hidden' name='csrf' value='%s'>" % _e(s["csrf"])
-            if u["ativo"] and u["bloqueado_ate"] <= agora:
+            botao_ativo = ""
+            if u["ativo"]:
                 botao_ativo = ("<form method='post' action='/usuarios/%d/ativar'>%s"
                                "<input type='hidden' name='valor' value='0'>"
                                "<button class='botao sec peq'>Desativar</button></form>"
                                % (u["id"], csrf))
-            else:
-                botao_ativo = ("<form method='post' action='/usuarios/%d/ativar'>%s"
+            if bloqueado or not u["ativo"]:
+                botao_ativo += ("<form method='post' action='/usuarios/%d/ativar'>%s"
                                "<input type='hidden' name='valor' value='1'>"
                                "<button class='botao sec peq'>%s</button></form>"
                                % (u["id"], csrf, "Desbloquear" if u["ativo"] else "Reativar"))
@@ -2464,6 +2767,7 @@ class HandlerPainel(BaseHTTPRequestHandler):
             "<div class='cartao'><div class='acoes' style='justify-content:space-between'>"
             "<h1 style='margin:0'>%s</h1><div class='acoes'>"
             "<a class='botao' href='/fichas/%s/editar'>Editar ficha</a>"
+            "<a class='botao sec' href='/fichas/%s/versoes'>Versões anteriores (%d)</a>"
             "<a class='botao sec' href='/fichas'>Voltar à lista</a></div></div>"
             "<p>%s %s</p><p class='dica'>Criada por %s em %s · última alteração por %s em %s</p>"
             "</div>"
@@ -2478,7 +2782,9 @@ class HandlerPainel(BaseHTTPRequestHandler):
             "<div class='cartao'><h2>Histórico da ficha</h2><div class='rolagem'><table>"
             "<tr><th>Quando</th><th>Quem / aparelho</th><th>Ação</th><th>Detalhe</th></tr>%s"
             "</table></div></div>"
-            % (_e(f["nome"] or f["alcunha"]), sid,
+            % (_e(f["nome"] or f["alcunha"]), sid, sid,
+               db.execute("SELECT COUNT(*) FROM versoes_ficha WHERE ficha_id=?",
+                          (sid,)).fetchone()[0],
                self._etq_comportamento(f["comportamento"]), self._etq_status(f.get("status")),
                _e(f["criado_por"]), _e(self._quando(f["criado_em"])), _e(f["atualizado_por"]),
                _e(self._quando(f["atualizado_em"])),
@@ -2489,6 +2795,48 @@ class HandlerPainel(BaseHTTPRequestHandler):
                "<p class='dica'>Sem fotos. As fotos são enviadas pelo aplicativo.</p>",
                historico or "<tr><td colspan='4'>Sem registros.</td></tr>"))
         self._enviar(200, self._pagina(f["nome"] or "Ficha", corpo, s, "/fichas"))
+
+    def _g_versoes(self, db, s, sid, numero=None):
+        """Conteudo completo que a ficha tinha antes de cada edicao (so administrador)."""
+        if numero is None:
+            linhas = "".join(
+                "<tr><td><a href='/fichas/%s/versoes/%d'>nº %d</a></td><td class='mono'>%s</td>"
+                "<td>%s</td><td><small>%s em %s</small></td><td>%s</td></tr>" % (
+                    sid, v["id"], v["id"], _e(self._quando(v["ts"])), _e(v["editado_por"]),
+                    _e(v["versao_de_por"]), _e(self._quando(v["versao_de_em"])),
+                    "<span class='etq perigo'>conflito</span>" if v["conflito"] else "")
+                for v in db.execute("SELECT * FROM versoes_ficha WHERE ficha_id=? "
+                                    "ORDER BY id DESC LIMIT 200", (sid,)))
+            corpo = ("<div class='cartao'><h1>Versões anteriores</h1><p class='acoes'>"
+                     "<a class='botao sec' href='/fichas/%s'>Voltar à ficha</a></p>"
+                     "<div class='rolagem'><table><tr><th>Versão</th><th>Substituída em</th>"
+                     "<th>Por</th><th>Tinha sido gravada por</th><th></th></tr>%s</table></div>"
+                     "</div>" % (sid, linhas or "<tr><td colspan='5'>Nenhuma.</td></tr>"))
+            return self._enviar(200, self._pagina("Versões", corpo, s, "/fichas"))
+        v = db.execute("SELECT * FROM versoes_ficha WHERE id=? AND ficha_id=?",
+                       (int(numero), sid)).fetchone()
+        if not v:
+            return self._html(404, "Versão não encontrada.")
+        dados = json.loads(v["dados"])
+        auditar(db, s["usuario"]["usuario"], "painel", "VER_FICHA",
+                "%s (%s) | versão anterior nº %d" % (sid, dados.get("nome", ""), v["id"]))
+        db.commit()
+
+        def valor(x):
+            if isinstance(x, list):
+                return "<br>".join(
+                    _e(" | ".join("%s: %s" % (k, c) for k, c in i.items() if c)
+                       if isinstance(i, dict) else i) for i in x) or "—"
+            return "<span style='white-space:pre-wrap'>%s</span>" % (_e(x) or "—")
+
+        linhas = "".join("<tr><th style='text-align:left'>%s</th><td>%s</td></tr>"
+                         % (_e(k), valor(x)) for k, x in dados.items())
+        corpo = ("<div class='cartao'><h1>Versão anterior nº %d</h1><p class='dica'>Substituída "
+                 "em %s por %s.</p><p class='acoes'><a class='botao sec' "
+                 "href='/fichas/%s/versoes'>Voltar</a></p><div class='rolagem'><table>%s</table>"
+                 "</div></div>" % (v["id"], _e(self._quando(v["ts"])), _e(v["editado_por"]),
+                                   sid, linhas))
+        self._enviar(200, self._pagina("Versão anterior", corpo, s, "/fichas"))
 
     def _dados_do_formulario(self):
         """Converte o formulario do painel no mesmo formato JSON que o app envia."""
@@ -2632,6 +2980,17 @@ class HandlerPainel(BaseHTTPRequestHandler):
             out.append("<b>O endereço pela internet é um número de IP.</b> IPs da rede local "
                        "(192.168...) não funcionam no 4G. Use o nome .ts.net em "
                        "<a href='/config'>Configurações</a>.")
+        ontem = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 86400))
+        anormais = db.execute("SELECT DISTINCT usuario FROM auditoria WHERE "
+                              "acao='VOLUME_ANORMAL' AND ts > ?", (ontem,)).fetchall()
+        if anormais:
+            out.append("<b>Volume anormal de acessos nas últimas 24 horas:</b> %s. Confira em "
+                       "<a href='/auditoria'>Auditoria</a>."
+                       % _e(", ".join(r["usuario"] for r in anormais)))
+        if atualizador_antigo():
+            out.append("<b>Reforce o instalador de atualizações:</b> rode uma vez "
+                       "<span class='mono'>sudo ./instalar.sh</span> com a pasta do pacote mais "
+                       "novo. Os dados são mantidos.")
         idade = idade_ultimo_backup_horas()
         if idade is None:
             out.append("<b>Ainda não há backup automático.</b> O primeiro é feito poucos "
@@ -2720,25 +3079,43 @@ class HandlerPainel(BaseHTTPRequestHandler):
 
     def _g_auditoria(self, db, s, q):
         filtro = (q.get("usuario") or [""])[0].strip().lower()
-        sql, args = "SELECT * FROM auditoria", []
+        onde, args = "", []
         if filtro:
-            sql += " WHERE usuario = ?"
-            args.append(filtro)
-        sql += " ORDER BY id DESC LIMIT 300"
+            onde, args = " WHERE usuario = ?", [filtro]
+        destaque = " style='background:var(--erro-f);color:var(--erro-t)'"
         linhas = "".join(
-            "<tr><td class='mono'>%s</td><td>%s</td><td class='mono'>%s<br><small>%s</small></td>"
+            "<tr%s><td class='mono'>%s</td><td>%s</td><td class='mono'>%s<br><small>%s</small></td>"
             "<td>%s</td><td><small>%s</small></td></tr>" % (
+                destaque if r["acao"] == "VOLUME_ANORMAL" else "",
                 _e(r["ts"]), _e(r["usuario"]), _e(r["ip"]), _e(r["dispositivo"]),
                 _e(r["acao"]), _e(r["alvo"]))
-            for r in db.execute(sql, args))
-        corpo = ("<div class='cartao'><h2>Registro de acessos (últimos 300)</h2>"
+            for r in db.execute("SELECT * FROM auditoria%s ORDER BY id DESC LIMIT 300" % onde, args))
+        # O destaque considera a soma do usuario na hora, nao cada aparelho.
+        volume = ""
+        for r in db.execute(
+                "SELECT hora, usuario, tipo, SUM(pedidos) AS pedidos, SUM(itens) AS itens, "
+                "GROUP_CONCAT(ip || ' ' || dispositivo, '; ') AS origens FROM acessos%s "
+                "GROUP BY hora, usuario, tipo ORDER BY hora DESC, usuario LIMIT 200" % onde, args):
+            medida, limite = LIMITES_VOLUME.get(r["tipo"], ("pedidos", 0))
+            volume += ("<tr%s><td class='mono'>%sh</td><td>%s</td><td>%s</td><td>%d</td>"
+                       "<td>%d</td><td><small>%s</small></td></tr>" % (
+                           destaque if limite and r[medida] >= limite else "", _e(r["hora"]),
+                           _e(r["usuario"]), _e(r["tipo"]), r["pedidos"], r["itens"],
+                           _e(r["origens"])))
+        corpo = ("<div class='cartao'><h2>Volume de acessos (por hora)</h2>"
+                 "<p class='dica'>Sincronizações, listagens e fotos. Linhas destacadas passaram "
+                 "do volume esperado.</p><div class='rolagem'><table><tr><th>Hora</th>"
+                 "<th>Usuário</th><th>Tipo</th><th>Pedidos</th><th>Itens</th>"
+                 "<th>IP / aparelho</th></tr>%s</table></div></div>"
+                 "<div class='cartao'><h2>Registro de acessos (últimos 300)</h2>"
                  "<form method='get' class='acoes' style='margin-bottom:12px'>"
                  "<input name='usuario' value='%s' placeholder='Filtrar por login' "
                  "style='max-width:260px'><button class='botao peq'>Filtrar</button>"
                  "<a class='botao sec peq' href='/auditoria'>Limpar</a></form>"
                  "<div class='rolagem'><table><tr><th>Data/hora</th><th>Usuário</th><th>IP / aparelho</th>"
                  "<th>Ação</th><th>Detalhe</th></tr>%s</table></div></div>"
-                 % (_e(filtro), linhas or "<tr><td colspan='5'>Nenhum registro.</td></tr>"))
+                 % (volume or "<tr><td colspan='6'>Nenhum registro.</td></tr>", _e(filtro),
+                    linhas or "<tr><td colspan='5'>Nenhum registro.</td></tr>"))
         self._enviar(200, self._pagina("Auditoria", corpo, s, "/auditoria"))
 
     def _g_avisos(self, db, s):

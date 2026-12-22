@@ -26,6 +26,15 @@ fi
 
 install -d -m 755 "$DIR_APP"
 install -m 644 "$ORIGEM/keep_servidor.py" "$DIR_APP/keep_servidor.py"
+# Chave PÚBLICA das releases, numa pasta que só o root altera: é com ela que o
+# atualizar-servidor.sh confere a assinatura antes de instalar.
+cat > "$DIR_APP/chave-publica-release.pem" <<'CHAVE'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEuMPliZVZiBvO18tLVbJ9f7l88YP7
+z/ttbQsAejJ3Qhk6YB+gh85HVK6OZawpsq6Jw6Uveu9qai58ohdJGyoGmA==
+-----END PUBLIC KEY-----
+CHAVE
+chmod 644 "$DIR_APP/chave-publica-release.pem"
 install -m 755 "$ORIGEM/atualizar-servidor.sh" "$DIR_APP/atualizar-servidor.sh"
 ln -sf "$DIR_APP/atualizar-servidor.sh" /usr/local/bin/keeppolicial-atualizar
 install -d -m 700 -o "$USUARIO_SVC" -g "$USUARIO_SVC" "$DIR_DADOS"
@@ -99,7 +108,8 @@ systemctl enable --now keeppolicial-atualizar.path
 systemctl enable --now keeppolicial.service
 systemctl restart keeppolicial.service
 
-PORTA=$(python3 -c "import json;print(json.load(open('$DIR_DADOS/config.json'))['porta'])")
+# config.json é gravável pelo serviço: o root só aceita números dele.
+PORTA=$(python3 -I -c "import json;print(int(json.load(open('$DIR_DADOS/config.json'))['porta']))")
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
     ufw allow "$PORTA"/tcp comment "Keep Policial"
 fi
@@ -113,7 +123,7 @@ if ! grep -q " admin " <<<"$LISTA_USUARIOS"; then
 fi
 
 # Atalho no menu de aplicativos: abre o painel do administrador no navegador.
-PORTA_PAINEL=$(python3 -c "import json;print(json.load(open('$DIR_DADOS/config.json')).get('porta_painel', 8480))")
+PORTA_PAINEL=$(python3 -I -c "import json;print(int(json.load(open('$DIR_DADOS/config.json')).get('porta_painel', 8480)))")
 cat > /usr/share/applications/keeppolicial-painel.desktop <<EOF
 [Desktop Entry]
 Type=Application

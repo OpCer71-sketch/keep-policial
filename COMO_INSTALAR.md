@@ -79,6 +79,10 @@ sudo keeppolicial-atualizar
 > **Vindo da versão 2.0:** rode `sudo ./instalar.sh` uma vez com a pasta `servidor` da versão 3.0.
 > Isso instala o serviço de atualização. As próximas versões chegam pelo painel. Os dados e usuários são mantidos.
 
+> **Importante, versão 3.5:** depois de atualizar pelo painel, rode **uma vez** `sudo ./instalar.sh` com a pasta
+> `servidor` do pacote 3.5. A atualização pelo painel troca só o programa; o `instalar.sh` corrige o serviço de
+> atualização que roda como root (passa a conferir a assinatura). Os dados e usuários são mantidos.
+
 ### Falhas e suporte (versão 3.1)
 
 O servidor anota erros dele e do aplicativo (travamentos, falha de backup, de atualização etc.) em **Falhas** no painel, **sem CPF, senhas, nomes de fichas, IDs ou endereços**.
