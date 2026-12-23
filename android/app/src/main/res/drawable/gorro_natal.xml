@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Gorro de Natal mostrado sobre o nome na tela de login (só na época de Natal). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="40dp"
+    android:viewportWidth="48"
+    android:viewportHeight="40">
+    <path
+        android:fillColor="#D32F2F"
+        android:pathData="M8,30 C10,16 18,4 28,5 C36,6 41,12 42,23 L37,23 C36,18 34,16 33,15 C35,20 37,25 38,30 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#9E9E9E"
+        android:strokeWidth="1"
+        android:pathData="M9,28 L37,28 C41,28 41,37 37,37 L9,37 C5,37 5,28 9,28 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#9E9E9E"
+        android:strokeWidth="1"
+        android:pathData="M39.5,20 C42.5,20 45,22.5 45,25.5 C45,28.5 42.5,31 39.5,31 C36.5,31 34,28.5 34,25.5 C34,22.5 36.5,20 39.5,20 Z" />
+</vector>

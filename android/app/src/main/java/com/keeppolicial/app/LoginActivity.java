@@ -23,6 +23,7 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
 
 /**
@@ -59,6 +60,13 @@ public class LoginActivity extends BaseActivity {
         });
         setContentView(R.layout.activity_login);
         tvDestacamento = findViewById(R.id.tvDestacamento);
+        // Enfeite de Natal: de 1º de dezembro a 6 de janeiro, um gorro sobre o nome.
+        Calendar hoje = Calendar.getInstance();
+        int mes = hoje.get(Calendar.MONTH);
+        if (mes == Calendar.DECEMBER
+                || (mes == Calendar.JANUARY && hoje.get(Calendar.DAY_OF_MONTH) <= 6)) {
+            tvDestacamento.setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.gorro_natal, 0, 0);
+        }
         tvEndereco = findViewById(R.id.tvEndereco);
         tvServidores = findViewById(R.id.tvServidores);
         etAcesso = findViewById(R.id.etAcesso);
